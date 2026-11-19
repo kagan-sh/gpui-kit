@@ -13,7 +13,7 @@ use gpui::{
     prelude::FluentBuilder, px, rems,
 };
 use gpui::{ClickEvent, Half, MouseDownEvent, OwnedMenuItem, Point, Subscription};
-use gpui_base::TestSupportExt as _;
+use gpui_base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt as _};
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -1265,7 +1265,7 @@ impl PopupMenu {
         }
 
         let icon = if let Some(icon) = icon {
-            icon.clone()
+            icon
         } else if checked {
             Icon::new(IconName::Check)
         } else {
@@ -1278,9 +1278,8 @@ impl PopupMenu {
     /// Calculate the anchor corner and left offset for child submenu
     fn update_submenu_menu_anchor(&mut self, window: &Window, cx: &App) {
         let bounds = self.bounds;
-        // Open the submenu on the left only when, placed at this menu's right
-        // edge, it would run past the window's. Its width is the one it was
-        // last drawn at, or this menu's own until it has been drawn.
+        // The submenu's width is the one it was last drawn at, or this
+        // menu's own until it has been drawn.
         let submenu_width = self
             .selected_index
             .and_then(|ix| match self.menu_items.get(ix) {
@@ -1290,7 +1289,14 @@ impl PopupMenu {
             .filter(|width| *width > Pixels::ZERO)
             .unwrap_or(bounds.size.width);
         let rem_size = window.rem_size();
-        let (anchor, left) = if bounds.right() + submenu_width > window.viewport_size().width {
+        // A submenu opens on the end side: right in LTR, left in RTL, and
+        // flips only when it would run past the window on that side.
+        let open_left = if LayoutDirection::global(cx).is_rtl() {
+            bounds.left() - submenu_width >= Pixels::ZERO
+        } else {
+            bounds.right() + submenu_width > window.viewport_size().width
+        };
+        let (anchor, left) = if open_left {
             (Anchor::TopRight, -rems(1.).to_pixels(rem_size))
         } else {
             (
@@ -1382,6 +1388,7 @@ impl PopupMenu {
                 .disabled(true),
             PopupMenuItem::Label(label) => this.disabled(true).cursor_default().child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .cursor_default()
                     .items_center()
                     .gap_x_1()
@@ -1402,6 +1409,7 @@ impl PopupMenu {
                 .disabled(*disabled)
                 .child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .flex_1()
                         .min_h(item_height)
                         .items_center()
@@ -1414,7 +1422,7 @@ impl PopupMenu {
                             cx,
                         ))
                         .child((render)(window, cx))
-                        .children(right_check_icon.map(|icon| icon.ml_3())),
+                        .children(right_check_icon.map(|icon| icon.ms(rems(0.75), cx))),
                 ),
             PopupMenuItem::Item {
                 icon,
@@ -1445,6 +1453,7 @@ impl PopupMenu {
                 ))
                 .child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .w_full()
                         .gap_3()
                         .items_center()
@@ -1454,6 +1463,7 @@ impl PopupMenu {
                         .when(show_link_icon, |this| {
                             this.child(
                                 h_flex()
+                                    .flex_row_dir(cx)
                                     .w_full()
                                     .justify_between()
                                     .gap_1p5()
@@ -1484,6 +1494,7 @@ impl PopupMenu {
                 .items_start()
                 .child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .min_h(item_height)
                         .size_full()
                         .items_center()
@@ -1497,15 +1508,20 @@ impl PopupMenu {
                         ))
                         .child(
                             h_flex()
+                                .flex_row_dir(cx)
                                 .flex_1()
                                 .gap_2()
                                 .items_center()
                                 .justify_between()
                                 .child(label.clone())
                                 .child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .xsmall()
-                                        .text_color(cx.theme().muted_foreground),
+                                    Icon::new(if LayoutDirection::global(cx).is_rtl() {
+                                        IconName::ChevronLeft
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .xsmall()
+                                    .text_color(cx.theme().muted_foreground),
                                 ),
                         ),
                 )
@@ -1575,7 +1591,7 @@ impl Render for PopupMenu {
 
         self.scroll_to_checked_item(cx);
 
-        let view = cx.entity().clone();
+        let view = cx.entity();
         let items_count = self.menu_items.len();
 
         let max_height = self.max_height.unwrap_or_else(|| {
@@ -1634,23 +1650,27 @@ impl Render for PopupMenu {
                             // Ignore last separator
                             .filter(|(ix, item)| !(*ix + 1 == items_count && item.is_separator()))
                             .map(|(ix, item)| self.render_item(ix, item, options, window, cx)),
-                    )
-                    .on_prepaint(move |bounds, _, cx| {
-                        view.update(cx, |menu, cx| {
-                            let width_changed = menu.bounds.size.width != bounds.size.width;
-                            menu.bounds = bounds;
-                            if width_changed {
-                                if let Some(parent) = menu
-                                    .parent_menu
-                                    .as_ref()
-                                    .and_then(|parent| parent.upgrade())
-                                {
-                                    parent.update(cx, |_, cx| cx.notify());
-                                }
-                            }
-                        });
-                    }),
+                    ),
             )
+            // Measure on this element, not on the scrolling `items` container:
+            // the probe is a full-size absolute child, which would count as
+            // scrollable content there and, with the container's padding added
+            // on top, leave a menu that fits scrollable by that padding.
+            .on_prepaint(move |bounds, _, cx| {
+                view.update(cx, |menu, cx| {
+                    let width_changed = menu.bounds.size.width != bounds.size.width;
+                    menu.bounds = bounds;
+                    if width_changed {
+                        if let Some(parent) = menu
+                            .parent_menu
+                            .as_ref()
+                            .and_then(|parent| parent.upgrade())
+                        {
+                            parent.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                });
+            })
             .when(self.scrollable, |this| {
                 this.vertical_scrollbar(&self.scroll_handle)
             })
@@ -1726,5 +1746,22 @@ mod tests {
         );
         assert_eq!(PopupMenuItem::separator().a11y_label(), None);
         assert_eq!(PopupMenuItem::element(|_, _| div()).a11y_label(), None);
+    }
+
+    #[gpui::test]
+    fn scrollable_menu_that_fits_has_nothing_to_scroll(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let (menu, cx) = cx.add_window_view(|_, cx| {
+            PopupMenu::new(cx)
+                .scrollable(true)
+                .item(PopupMenuItem::new("One"))
+                .item(PopupMenuItem::new("Two"))
+                .item(PopupMenuItem::new("Three"))
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        menu.read_with(cx, |menu, _| {
+            assert_eq!(menu.scroll_handle.max_offset(), gpui::Point::default());
+        });
     }
 }

@@ -281,7 +281,11 @@ pub(crate) async fn remove_surface_when_free(
 
     for _ in 0..30 {
         match window.update(cx, |_, window, _| {
-            window.enable_window_composition()?.remove_surface(surface)
+            window.enable_window_composition()?.remove_surface(surface)?;
+            // The rendered frame still blocks pointer input where the surface was,
+            // so draw again for hover and clicks to reach the elements beneath.
+            window.refresh();
+            anyhow::Ok(())
         }) {
             Ok(Ok(())) => return,
             Ok(Err(error)) => {
@@ -669,13 +673,13 @@ impl Render for WebView {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl IntoElement {
-        let view = cx.entity().clone();
+        let view = cx.entity();
 
         div()
             .track_focus(&self.focus_handle)
             .size_full()
             .child({
-                let view = cx.entity().clone();
+                let view = cx.entity();
                 canvas(
                     move |bounds, _, cx| view.update(cx, |r, _| r.bounds = bounds),
                     |_, _, _, _| {},
@@ -705,6 +709,7 @@ impl WebViewElement {
     }
 }
 
+#[cfg(not(feature = "gpui-fast"))]
 impl IntoElement for WebViewElement {
     type Element = WebViewElement;
 
