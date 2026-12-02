@@ -107,8 +107,8 @@ impl ResizableState {
         } else if let Some(previous) = self.previous_visible_panel(ix) {
             // Last panel: drive its size by resizing the previous sibling so
             // the freed space lands here.
-            let delta = self.drawn_size(ix) - size;
-            let previous_size = self.drawn_size(previous);
+            let delta = self.sizes[ix] - size;
+            let previous_size = self.sizes[previous];
             self.resize_panel_at_handle(previous, previous_size + delta, window, cx);
         }
         self.done_resizing(cx);
@@ -398,17 +398,6 @@ impl ResizableState {
         self.bounds.size.along(self.axis)
     }
 
-    /// A panel's size as last painted. A panel added or removed since the last
-    /// paint has no bounds yet, so its recorded size stands in.
-    fn drawn_size(&self, index: usize) -> Pixels {
-        let drawn = self.panels[index].bounds.size.along(self.axis);
-        if drawn.is_zero() {
-            self.sizes[index]
-        } else {
-            drawn
-        }
-    }
-
     pub(crate) fn done_resizing(&mut self, cx: &mut Context<Self>) {
         self.resizing_panel_ix = None;
         cx.emit(ResizablePanelEvent::Resized);
@@ -432,13 +421,15 @@ impl ResizableState {
         let Some(next) = self.next_visible_panel(ix) else {
             return;
         };
-        // The pointer position is relative to the last layout, not the flex basis.
+        // Start from the recorded sizes, not the drawn ones: a panel the
+        // container squeezed keeps the size it was given, and a drag elsewhere
+        // must not write the squeezed width back as that panel's own size.
         let mut sizes: Vec<_> = (0..self.panels.len())
             .map(|index| {
                 if self.panels[index].hidden {
                     px(0.)
                 } else {
-                    self.drawn_size(index)
+                    self.sizes[index]
                 }
             })
             .collect();
