@@ -10,7 +10,7 @@ use gpui::{
 };
 
 /// A control's root element whose accessibility node may be marked disabled.
-pub(crate) struct A11yDisabled<E> {
+pub struct A11yDisabled<E> {
     inner: E,
     disabled: bool,
 }
@@ -25,7 +25,7 @@ impl<E> A11yDisabled<E> {
 ///
 /// Call it at the end of the control's builder chain. With `test-support`, the
 /// wrapper goes inside the observation, so its snapshot reports the flag too.
-pub(crate) trait A11yDisabledExt: Sized {
+pub trait A11yDisabledExt: Sized {
     type Output: IntoElement;
 
     fn a11y_disabled(self, disabled: bool) -> Self::Output;
@@ -57,15 +57,6 @@ impl<E: Element<PrepaintState = Option<gpui::Hitbox>> + InteractiveElement> A11y
 
     fn a11y_disabled(self, disabled: bool) -> Self::Output {
         self.map_inner(|inner| A11yDisabled::new(inner, disabled))
-    }
-}
-
-#[cfg(not(feature = "gpui-fast"))]
-impl<E: Element> IntoElement for A11yDisabled<E> {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
     }
 }
 

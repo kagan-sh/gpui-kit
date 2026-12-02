@@ -6,12 +6,14 @@ mod composition;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
 #[cfg(all(
     feature = "gpui-fast",
     feature = "windows-composition",
     target_os = "windows"
 ))]
-mod windows;
+mod windows_composition;
 
 #[cfg(all(feature = "gpui-fast", target_os = "macos"))]
 use composition::NativeWebViewSurface;
@@ -22,7 +24,7 @@ use linux::NativeWebViewSurface;
     feature = "windows-composition",
     target_os = "windows"
 ))]
-use windows::NativeWebViewSurface;
+use windows_composition::NativeWebViewSurface;
 
 #[cfg(all(
     feature = "gpui-fast",
@@ -224,8 +226,9 @@ impl WebViewHandle {
 ///
 /// With the `gpui-fast` feature, macOS and Linux host the native view in a window
 /// composition surface, so deferred GPUI overlays render above the page. Windows does the
-/// same when `windows-composition` is also on. Without that, the native view covers GPUI
-/// content in its bounds and extends past a container that clips it.
+/// same when `windows-composition` is also on; without it the native view covers GPUI
+/// content in its bounds and still clips to its container. Elsewhere, without composition,
+/// it extends past a container that clips it.
 ///
 /// [experimental]
 pub struct WebView {
@@ -237,6 +240,8 @@ pub struct WebView {
     zoom: Cell<f64>,
     /// Whether the last geometry update failed, so each failure is logged once until it recovers.
     geometry_failed: Cell<bool>,
+    #[cfg(target_os = "windows")]
+    clip: windows::NativeClip,
     #[cfg(all(
         feature = "gpui-fast",
         any(
@@ -259,6 +264,11 @@ pub struct WebView {
     /// The window-relative origin that page clicks are forwarded to GPUI from.
     #[cfg(target_os = "linux")]
     origin: Rc<Cell<gpui::Point<Pixels>>>,
+    /// The X11 window of the GPUI window, which takes the keyboard back from the page.
+    #[cfg(target_os = "linux")]
+    host: Option<std::ffi::c_ulong>,
+    #[cfg(target_os = "linux")]
+    _release_keyboard: Option<gpui::Subscription>,
 }
 
 /// `remove_surface` needs the app. Drop and page callbacks run while it is still
@@ -348,19 +358,39 @@ impl WebView {
         };
         #[cfg(target_os = "linux")]
         let origin = Rc::new(Cell::new(gpui::Point::default()));
+        let focus_handle = cx.focus_handle();
         #[cfg(target_os = "linux")]
-        linux::forward_mouse_down(&webview, origin.clone(), window, cx);
+        linux::forward_mouse_down(&webview, origin.clone(), focus_handle.clone(), window, cx);
         #[cfg(target_os = "linux")]
         linux::match_scale_factor(&webview, window.scale_factor(), 1.0);
+        #[cfg(target_os = "linux")]
+        let host = linux::host_window(window);
+        #[cfg(target_os = "linux")]
+        if let Some(host) = host {
+            linux::keyboard::register(&linux::keyboard::page(&webview), host);
+        }
+        // Give the keyboard back to the GPUI window when GPUI focus leaves the page, including
+        // focus moved from code, which the page cannot see.
+        #[cfg(target_os = "linux")]
+        let _release_keyboard = host.map(|host| {
+            let page = gtk::prelude::ObjectExt::downgrade(&linux::keyboard::page(&webview));
+            window.on_focus_out(&focus_handle, cx, move |_, _, _| {
+                if let Some(page) = page.upgrade() {
+                    linux::keyboard::release(&page, host);
+                }
+            })
+        });
         #[cfg(not(any(all(feature = "gpui-fast", target_os = "macos"), target_os = "linux")))]
         let _ = window;
 
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             visible: Cell::new(true),
             bounds: Bounds::default(),
             zoom: Cell::new(1.0),
             geometry_failed: Cell::new(false),
+            #[cfg(target_os = "windows")]
+            clip: windows::NativeClip::default(),
             webview: Rc::new(webview),
             #[cfg(all(feature = "gpui-fast", target_os = "macos"))]
             composition,
@@ -382,6 +412,10 @@ impl WebView {
             scale_factor: Cell::new(window.scale_factor()),
             #[cfg(target_os = "linux")]
             origin,
+            #[cfg(target_os = "linux")]
+            host,
+            #[cfg(target_os = "linux")]
+            _release_keyboard,
         }
     }
 
@@ -412,7 +446,7 @@ impl WebView {
             target_os = "windows"
         ))]
         {
-            return windows::build(builder, window, cx);
+            return windows_composition::build(builder, window, cx);
         }
         #[cfg(not(all(
             feature = "gpui-fast",
@@ -471,13 +505,17 @@ impl WebView {
                 .set_bounds(&self.webview, bounds)
                 .map_err(|error| wry::Error::Io(std::io::Error::other(error)));
         }
+        #[cfg(target_os = "windows")]
+        self.clip
+            .clear(&self.webview)
+            .map_err(|error| wry::Error::Io(std::io::Error::other(error)))?;
         self.webview.set_bounds(bounds)
     }
 
     /// Apply full document bounds and an inherited clip without changing the DOM viewport.
     /// Empty clips hide the native surface while preserving the loaded document.
-    /// Partial clipping requires native window composition; without it, the native view
-    /// takes the full document bounds and extends past the clip.
+    /// Partial clipping is supported on Windows and with native window composition.
+    /// Otherwise, the native view takes the full document bounds and extends past the clip.
     pub fn set_geometry(
         &self,
         document: Bounds<Pixels>,
@@ -514,6 +552,12 @@ impl WebView {
             surface.set_geometry(&self.webview, document, visible)?;
             surface.set_visible(true)?;
             self.webview.set_visible(true)?;
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        if visible != document {
+            self.clip.set_geometry(&self.webview, document, visible)?;
+            self.set_native_visible(true)?;
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -560,6 +604,12 @@ impl WebView {
     pub fn set_visible(&self, visible: bool) -> wry::Result<()> {
         // A focus error must not leave a closing native view covering the window.
         let focus_result = if !visible && self.visible.get() {
+            #[cfg(target_os = "linux")]
+            {
+                self.release_keyboard();
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
             self.webview.focus_parent()
         } else {
             Ok(())
@@ -567,6 +617,28 @@ impl WebView {
         self.set_native_visible(visible)?;
         self.visible.set(visible);
         focus_result
+    }
+
+    /// Give the page keyboard focus.
+    ///
+    /// On Linux this also gives the page the X11 input focus while its window has it, so typing
+    /// reaches the page wherever the pointer is. Wry's `focus` only moves focus within GTK.
+    pub fn focus(&self) -> wry::Result<()> {
+        self.webview.focus()?;
+        #[cfg(target_os = "linux")]
+        if let Some(host) = self.host {
+            linux::keyboard::focus_if_active(&linux::keyboard::page(&self.webview), host);
+        }
+        Ok(())
+    }
+
+    /// Give the X11 input focus back to the GPUI window, if the page has it. On Linux, Wry's
+    /// `focus_parent` only focuses GTK's own window.
+    #[cfg(target_os = "linux")]
+    fn release_keyboard(&self) {
+        if let Some(host) = self.host {
+            linux::keyboard::release(&linux::keyboard::page(&self.webview), host);
+        }
     }
 
     /// Show the webview.
@@ -709,15 +781,6 @@ impl WebViewElement {
     }
 }
 
-#[cfg(not(feature = "gpui-fast"))]
-impl IntoElement for WebViewElement {
-    type Element = WebViewElement;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for WebViewElement {
     type RequestLayoutState = ();
     type PrepaintState = Option<Hitbox>;
@@ -779,6 +842,11 @@ impl Element for WebViewElement {
         }
         #[cfg(target_os = "linux")]
         parent.origin.set(bounds.origin);
+        // While a GPUI Fast scroll layer paints, the content mask also covers the overscan
+        // painted around its viewport; the native view must stay inside the viewport.
+        #[cfg(feature = "gpui-fast")]
+        let clip = window.surface_clip();
+        #[cfg(not(feature = "gpui-fast"))]
         let clip = window.content_mask().bounds;
         if let Err(error) = parent.set_geometry(bounds, clip) {
             if !parent.geometry_failed.replace(true) {
@@ -875,11 +943,20 @@ impl Element for WebViewElement {
             }
         }
         let bounds = hitbox.clone().map(|h| h.bounds).unwrap_or(bounds);
+        #[cfg(target_os = "linux")]
+        let host = self.parent.read(cx).host;
+        #[cfg(not(target_os = "linux"))]
+        let _ = cx;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let webview = self.view.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, _, _, _| {
                 if !bounds.contains(&event.position) {
                     // Click white space to blur the input focus
+                    #[cfg(target_os = "linux")]
+                    if let Some(host) = host {
+                        linux::keyboard::release(&linux::keyboard::page(&webview), host);
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     let _ = webview.focus_parent();
                 }
             });

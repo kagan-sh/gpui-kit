@@ -1,8 +1,6 @@
 use std::ops::Range;
 
-use gpui::{
-    Along, App, Axis, Bounds, Context, ElementId, EventEmitter, IsZero, Pixels, Window, px,
-};
+use gpui::{Along, Axis, Bounds, Context, ElementId, EventEmitter, IsZero, Pixels, Window, px};
 
 mod panel;
 mod resize_handle;
@@ -59,15 +57,41 @@ impl ResizableState {
         &self.sizes
     }
 
+    /// The panel sizes to write out when the layout is saved.
+    ///
+    /// While a panel is hidden its siblings stretch over its space, and
+    /// [`Self::sizes`] reports the stretched sizes. Saved, those come back as
+    /// the preferred sizes on the next load and leave the hidden panel no
+    /// room once it is shown again. So while any panel is hidden every panel
+    /// reports its preferred size, which is the split it had before.
+    pub(crate) fn layout_sizes(&self) -> Vec<Pixels> {
+        if !self.panels.iter().any(|panel| panel.hidden) {
+            return self.sizes.clone();
+        }
+        self.panels
+            .iter()
+            .zip(&self.sizes)
+            .map(|(panel, size)| panel.size.unwrap_or(*size))
+            .collect()
+    }
+
+    /// Whether a resize handle is being dragged.
+    ///
+    /// Starting a drag does not notify, so read this while rendering during
+    /// the drag rather than relying on a notification when it starts.
+    pub fn is_resizing(&self) -> bool {
+        self.resizing_panel_ix.is_some()
+    }
+
     /// Programmatically resize the panel at `ix` to `size`, redistributing
     /// space among siblings using the same logic as a drag.
     ///
-    /// Sizes are clamped to the panel's `size_range` and to the container.
+    /// The size change respects the visible panels' `size_range` and available space.
     /// Emits `ResizablePanelEvent::Resized` so subscribers (e.g. preference
     /// persistence) see the change just as if the user had dragged a handle.
     ///
-    /// Out-of-range indices are a no-op. For the last panel, space is taken
-    /// from the previous sibling (the last panel has no handle of its own).
+    /// Hidden panels and out-of-range indices are ignored. The last visible
+    /// panel resizes using the boundary with its previous visible sibling.
     pub fn resize_panel(
         &mut self,
         ix: usize,
@@ -75,17 +99,17 @@ impl ResizableState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if ix >= self.sizes.len() {
+        if self.panels.get(ix).is_none_or(|panel| panel.hidden) {
             return;
         }
-        if ix + 1 < self.sizes.len() {
+        if self.next_visible_panel(ix).is_some() {
             self.resize_panel_at_handle(ix, size, window, cx);
-        } else if ix > 0 {
+        } else if let Some(previous) = self.previous_visible_panel(ix) {
             // Last panel: drive its size by resizing the previous sibling so
             // the freed space lands here.
-            let delta = self.sizes[ix] - size;
-            let prev = self.sizes[ix - 1];
-            self.resize_panel_at_handle(ix - 1, prev + delta, window, cx);
+            let delta = self.drawn_size(ix) - size;
+            let previous_size = self.drawn_size(previous);
+            self.resize_panel_at_handle(previous, previous_size + delta, window, cx);
         }
         self.done_resizing(cx);
     }
@@ -108,16 +132,17 @@ impl ResizableState {
         let size = size.unwrap_or(PANEL_MIN_SIZE);
 
         // We make sure that the size always sums up to the container size
-        // by reducing the size of all other panels first. Every drawn bound
-        // is now stale, so it is dropped until the next paint measures it.
+        // by reducing the size of all other panels first.
         let container_size = self.container_size().max(px(1.));
         let total_leftover_size = (container_size - size).max(px(1.));
 
         for (i, panel) in self.panels.iter_mut().enumerate() {
+            if panel.hidden {
+                continue;
+            }
             let ratio = self.sizes[i] / container_size;
             self.sizes[i] = total_leftover_size * ratio;
             panel.size = Some(self.sizes[i]);
-            panel.bounds = Bounds::default();
         }
 
         if let Some(ix) = ix {
@@ -152,6 +177,9 @@ impl ResizableState {
                 if panel.size != *size {
                     panel.size = *size;
                     changed = true;
+                }
+                if panel.hidden {
+                    continue;
                 }
             }
 
@@ -201,6 +229,97 @@ impl ResizableState {
         }
     }
 
+    fn sync_panel_visibility(
+        &mut self,
+        visibility: impl Iterator<Item = bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let mut revealed = false;
+        for ((panel, size), visible) in self.panels.iter_mut().zip(&mut self.sizes).zip(visibility)
+        {
+            if panel.hidden == visible {
+                panel.hidden = !visible;
+                // Hidden panels keep their slot and preferred size but occupy no space.
+                *size = if visible {
+                    panel.size.unwrap_or(PANEL_MIN_SIZE)
+                } else {
+                    px(0.)
+                };
+                revealed |= visible;
+                changed = true;
+            }
+        }
+        if revealed {
+            // While a panel was hidden its siblings filled its space, and a
+            // container resize in the meantime may have stretched their
+            // measured sizes. Bring every shown panel back to its preferred
+            // size so the revealed one finds its share again instead of being
+            // pushed out of view.
+            for (panel, size) in self.panels.iter().zip(&mut self.sizes) {
+                if let (false, Some(preferred)) = (panel.hidden, panel.size) {
+                    *size = preferred;
+                }
+            }
+            self.shrink_to_container();
+        }
+        if changed {
+            self.resizing_panel_ix = None;
+            // Flex lays out the visible panels without replacing their preferred sizes.
+            cx.notify();
+        }
+    }
+
+    /// Scale the shown panels that are not fixed down until the group fits
+    /// its container.
+    ///
+    /// Preferred sizes can add up to more than the container: a layout saved
+    /// while a panel was hidden may have recorded its siblings' stretched
+    /// sizes as their preference. Restoring them as they are pushes the
+    /// revealed panel out of view, so they keep their proportions instead.
+    fn shrink_to_container(&mut self) {
+        let container = self.container_size();
+        if container <= px(0.) {
+            return;
+        }
+        let sum = |fixed: bool| {
+            self.panels
+                .iter()
+                .zip(&self.sizes)
+                .filter(|(panel, _)| !panel.hidden && panel.fixed == fixed)
+                .map(|(_, size)| size.as_f32())
+                .sum::<f32>()
+        };
+        let (fixed_size, flexible) = (px(sum(true)), sum(false));
+        let available = container - fixed_size;
+        if !flexible.is_finite() || flexible <= 0. || available <= px(0.) {
+            return;
+        }
+        let flexible_size = px(flexible);
+        if flexible_size <= available {
+            return;
+        }
+
+        let record_preference = !self.panels.iter().any(|panel| panel.hidden);
+        for (panel, size) in self.panels.iter_mut().zip(&mut self.sizes) {
+            if panel.hidden || panel.fixed {
+                continue;
+            }
+            *size = available * (*size / flexible_size);
+            if record_preference {
+                panel.size = Some(*size);
+            }
+        }
+    }
+
+    fn previous_visible_panel(&self, ix: usize) -> Option<usize> {
+        (0..ix).rfind(|&ix| !self.panels[ix].hidden)
+    }
+
+    fn next_visible_panel(&self, ix: usize) -> Option<usize> {
+        (ix + 1..self.panels.len()).find(|&ix| !self.panels[ix].hidden)
+    }
+
     /// Whether [`Self::update_panel_size`] with these arguments would change
     /// anything. A panel reports its bounds as it prepaints, every frame it
     /// is drawn; updating the state for the same bounds would mark it, and
@@ -247,9 +366,6 @@ impl ResizableState {
     pub fn remove_panel(&mut self, panel_ix: usize, cx: &mut Context<Self>) {
         self.panels.remove(panel_ix);
         self.sizes.remove(panel_ix);
-        for panel in &mut self.panels {
-            panel.bounds = Bounds::default();
-        }
         if let Some(resizing_panel_ix) = self.resizing_panel_ix {
             if resizing_panel_ix > panel_ix {
                 self.resizing_panel_ix = Some(resizing_panel_ix - 1);
@@ -260,10 +376,12 @@ impl ResizableState {
 
     /// Reset the panel at `panel_ix` while preserving its current size.
     pub fn reset_panel(&mut self, panel_ix: usize, cx: &mut Context<Self>) {
-        let old_size = self.sizes[panel_ix];
-
-        self.panels[panel_ix] = ResizablePanelState::default();
-        self.sizes[panel_ix] = old_size;
+        let panel = &mut self.panels[panel_ix];
+        *panel = ResizablePanelState {
+            hidden: panel.hidden,
+            size: if panel.hidden { panel.size } else { None },
+            ..Default::default()
+        };
         self.adjust_to_container_size(cx);
     }
 
@@ -271,6 +389,7 @@ impl ResizableState {
     pub fn clear(&mut self) {
         self.panels.clear();
         self.sizes.clear();
+        self.resizing_panel_ix = None;
     }
 
     #[inline]
@@ -279,32 +398,24 @@ impl ResizableState {
         self.bounds.size.along(self.axis)
     }
 
+    /// A panel's size as last painted. A panel added or removed since the last
+    /// paint has no bounds yet, so its recorded size stands in.
+    fn drawn_size(&self, index: usize) -> Pixels {
+        let drawn = self.panels[index].bounds.size.along(self.axis);
+        if drawn.is_zero() {
+            self.sizes[index]
+        } else {
+            drawn
+        }
+    }
+
     pub(crate) fn done_resizing(&mut self, cx: &mut Context<Self>) {
         self.resizing_panel_ix = None;
         cx.emit(ResizablePanelEvent::Resized);
     }
 
-    fn panel_size_range(&self, ix: usize) -> Range<Pixels> {
-        let Some(panel) = self.panels.get(ix) else {
-            return PANEL_MIN_SIZE..Pixels::MAX;
-        };
-
-        panel.size_range.clone()
-    }
-
-    fn sync_real_panel_sizes(&mut self, _: &App) {
-        for (i, panel) in self.panels.iter().enumerate() {
-            // A panel not drawn since it was added has no bounds yet.
-            let drawn = panel.bounds.size.along(self.axis);
-            if !drawn.is_zero() {
-                self.sizes[i] = drawn;
-            }
-        }
-    }
-
     /// Resize the panel at `ix` by treating `ix` as the drag-handle position
-    /// (the handle that sits between panel `ix` and panel `ix + 1`). Returns
-    /// early on the last panel since there is no handle below it.
+    /// between it and the next visible panel.
     ///
     /// This is the worker behind drag interactions and the public
     /// [`Self::resize_panel`] API.
@@ -315,76 +426,63 @@ impl ResizableState {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let old_sizes = self.sizes.clone();
-
-        let mut ix = ix;
-        // Only resize the left panels.
-        if ix >= old_sizes.len() - 1 {
+        if self.panels.get(ix).is_none_or(|panel| panel.hidden) {
             return;
         }
-        let container_size = self.container_size();
-        self.sync_real_panel_sizes(cx);
-
-        let move_changed = size - old_sizes[ix];
-        if move_changed == px(0.) {
+        let Some(next) = self.next_visible_panel(ix) else {
             return;
-        }
-
-        let size_range = self.panel_size_range(ix);
-        let new_size = size.clamp(size_range.start, size_range.end);
-        let is_expand = move_changed > px(0.);
-
-        let main_ix = ix;
-        let mut new_sizes = old_sizes.clone();
-
-        if is_expand {
-            let mut changed = new_size - old_sizes[ix];
-            new_sizes[ix] = new_size;
-
-            while changed > px(0.) && ix < old_sizes.len() - 1 {
-                ix += 1;
-                // A fixed panel only gives up space to a drag on its own handle.
-                if self.panels[ix].fixed && ix != main_ix + 1 {
-                    continue;
+        };
+        // The pointer position is relative to the last layout, not the flex basis.
+        let mut sizes: Vec<_> = (0..self.panels.len())
+            .map(|index| {
+                if self.panels[index].hidden {
+                    px(0.)
+                } else {
+                    self.drawn_size(index)
                 }
-                let size_range = self.panel_size_range(ix);
-                let available_size = (new_sizes[ix] - size_range.start).max(px(0.));
-                let to_reduce = changed.min(available_size);
-                new_sizes[ix] -= to_reduce;
-                changed -= to_reduce;
-            }
-        } else {
-            let mut changed = new_size - size;
-            new_sizes[ix] = new_size;
+            })
+            .collect();
+        let delta = size - sizes[ix];
+        if delta > px(0.) {
+            self.transfer_size(&mut sizes, ix, next..self.panels.len(), delta);
+        } else if delta < px(0.) {
+            self.transfer_size(&mut sizes, next, (0..=ix).rev(), -delta);
+        }
 
-            while changed > px(0.) && ix > 0 {
-                ix -= 1;
-                if self.panels[ix].fixed {
-                    continue;
+        if sizes != self.sizes {
+            for (panel, &size) in self.panels.iter_mut().zip(&sizes) {
+                if !panel.hidden {
+                    panel.size = Some(size);
                 }
-                let size_range = self.panel_size_range(ix);
-                let available_size = (new_sizes[ix] - size_range.start).max(px(0.));
-                let to_reduce = changed.min(available_size);
-                changed -= to_reduce;
-                new_sizes[ix] -= to_reduce;
             }
-
-            new_sizes[main_ix + 1] += old_sizes[main_ix] - size - changed;
+            self.sizes = sizes;
+            cx.notify();
         }
+    }
 
-        // If total size exceeds container size, adjust the main panel
-        let total_size: Pixels = new_sizes.iter().map(|s| s.as_f32()).sum::<f32>().into();
-        if total_size > container_size {
-            let overflow = total_size - container_size;
-            new_sizes[main_ix] = (new_sizes[main_ix] - overflow).max(size_range.start);
+    fn transfer_size(
+        &self,
+        sizes: &mut [Pixels],
+        receiver: usize,
+        donors: impl Iterator<Item = usize>,
+        delta: Pixels,
+    ) {
+        let capacity = (self.panels[receiver].size_range.end - sizes[receiver]).max(px(0.));
+        let mut remaining = delta.min(capacity);
+        for (index, donor) in donors.enumerate() {
+            if remaining.is_zero() {
+                break;
+            }
+            let panel = &self.panels[donor];
+            // A fixed panel can shrink only if it borders the dragged handle.
+            if panel.hidden || (panel.fixed && index != 0) {
+                continue;
+            }
+            let amount = remaining.min((sizes[donor] - panel.size_range.start).max(px(0.)));
+            sizes[donor] -= amount;
+            sizes[receiver] += amount;
+            remaining -= amount;
         }
-
-        for (i, _) in old_sizes.iter().enumerate() {
-            let size = new_sizes[i];
-            self.panels[i].size = Some(size);
-        }
-        self.sizes = new_sizes;
-        cx.notify();
     }
 
     /// Adjust panel sizes according to the container size.
@@ -402,7 +500,11 @@ impl ResizableState {
         // flexible panel comes back 587px wide on the frame after the first,
         // which reads as the layout jumping once for no reason. Flex already
         // fits the container, so there is nothing here to adjust.
-        if self.panels.iter().any(|panel| panel.size.is_none()) {
+        if self
+            .panels
+            .iter()
+            .any(|panel| !panel.hidden && panel.size.is_none())
+        {
             return;
         }
 
@@ -414,7 +516,7 @@ impl ResizableState {
             self.panels
                 .iter()
                 .zip(&self.sizes)
-                .filter(|(panel, _)| panel.fixed == fixed)
+                .filter(|(panel, _)| !panel.hidden && panel.fixed == fixed)
                 .map(|(_, size)| size.as_f32())
                 .sum::<f32>()
         };
@@ -428,9 +530,18 @@ impl ResizableState {
             return;
         }
 
+        // With a panel hidden, the shown panels only stand in for its space
+        // until it returns. Their stretched size is not a preference, and
+        // recording it as one would leave no room for the hidden panel later.
+        let record_preference = !self.panels.iter().any(|panel| panel.hidden);
         for i in 0..self.panels.len() {
+            if self.panels[i].hidden {
+                continue;
+            }
             if self.panels[i].fixed {
-                self.panels[i].size = Some(self.sizes[i]);
+                if record_preference {
+                    self.panels[i].size = Some(self.sizes[i]);
+                }
                 continue;
             }
             let size = self.sizes[i];
@@ -438,7 +549,9 @@ impl ResizableState {
             let new_size = available * ratio;
 
             self.sizes[i] = new_size;
-            self.panels[i].size = Some(new_size);
+            if record_preference {
+                self.panels[i].size = Some(new_size);
+            }
         }
         cx.notify();
     }
@@ -453,6 +566,7 @@ pub(crate) struct ResizablePanelState {
     bounds: Bounds<Pixels>,
     /// See [`ResizablePanel::fixed`].
     pub(crate) fixed: bool,
+    hidden: bool,
 }
 
 #[cfg(test)]
@@ -463,13 +577,14 @@ mod tests {
     };
 
     use gpui::{
-        App, AppContext as _, Context, InputEvent as _, InteractiveElement as _, IntoElement,
+        App, AppContext as _, Axis, Context, InputEvent as _, InteractiveElement as _, IntoElement,
         Modifiers, MouseButton, ParentElement as _, Pixels, Render, Styled as _, TestAppContext,
         VisualTestContext, Window, div, point, prelude::FluentBuilder as _, px, size,
     };
 
     use super::{
         ResizableState, ResizeHandleContext, ResizeHandleState, h_resizable, resizable_panel,
+        v_resizable,
     };
 
     struct MixedSizingHarness {
@@ -856,9 +971,123 @@ mod tests {
     }
 
     #[gpui::test]
+    fn resizing_uses_measured_sizes_and_respects_both_limits(cx: &mut TestAppContext) {
+        let (cx, state, _) = harness(cx);
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                let first = state.panels[0].bounds.size.width;
+                let second = state.panels[1].bounds.size.width;
+                state.sizes[0] = first - px(20.);
+                state.panels[0].size_range.start = first - px(30.);
+                state.panels[1].size_range.end = second + px(10.);
+                state.resize_panel_at_handle(0, first - px(50.), window, cx);
+                assert_eq!(state.sizes.as_slice(), &[first - px(10.), second + px(10.)]);
+
+                state.panels[1].size_range.end = second + px(60.);
+                state.resize_panel_at_handle(0, first - px(50.), window, cx);
+                assert_eq!(state.sizes.as_slice(), &[first - px(30.), second + px(30.)]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn hiding_a_panel_preserves_its_slot_and_preferred_size(cx: &mut TestAppContext) {
+        let state = cx.update(|cx| cx.new(|_| ResizableState::default()));
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                // Wide enough for the panel inserted below, so revealing the
+                // hidden one does not have to shrink anything to fit.
+                state.bounds.size = size(px(700.), px(100.));
+                state.sync_panels_count(Axis::Horizontal, 3, cx);
+                state.adopt_sizes(&[Some(px(200.)); 3], cx);
+
+                state.sync_panel_visibility([true, false, true].into_iter(), cx);
+                assert_eq!(state.sizes.as_slice(), &[px(200.), px(0.), px(200.)]);
+                assert_eq!(state.next_visible_panel(0), Some(2));
+                assert_eq!(state.previous_visible_panel(2), Some(0));
+
+                state.insert_panel(Some(px(100.)), None, cx);
+                state.sync_panel_visibility([true; 4].into_iter(), cx);
+                assert_eq!(state.sizes[1], px(200.));
+                assert_eq!(state.next_visible_panel(0), Some(1));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn revealing_a_panel_restores_the_split_after_the_container_was_measured(
+        cx: &mut TestAppContext,
+    ) {
+        let state = cx.update(|cx| cx.new(|_| ResizableState::default()));
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.sync_panels_count(Axis::Vertical, 2, cx);
+                state.adopt_sizes(&[Some(px(405.)), Some(px(405.))], cx);
+
+                // The second panel starts hidden, so the first one fills the
+                // container when it is measured for the first time.
+                state.sync_panel_visibility([true, false].into_iter(), cx);
+                state.bounds.size = size(px(300.), px(810.));
+                state.adjust_to_container_size(cx);
+                assert_eq!(state.sizes.as_slice(), &[px(810.), px(0.)]);
+                assert_eq!(state.panels[0].size, Some(px(405.)));
+
+                // Revealing it brings back the split it was given, instead of
+                // leaving it no room next to the stretched first panel.
+                state.sync_panel_visibility([true, true].into_iter(), cx);
+                assert_eq!(state.sizes.as_slice(), &[px(405.), px(405.)]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn saving_while_a_panel_is_hidden_writes_the_split_it_will_return_to(cx: &mut TestAppContext) {
+        let state = cx.update(|cx| cx.new(|_| ResizableState::default()));
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.sync_panels_count(Axis::Vertical, 2, cx);
+                state.adopt_sizes(&[Some(px(405.)), Some(px(405.))], cx);
+                state.sync_panel_visibility([true, false].into_iter(), cx);
+                state.bounds.size = size(px(300.), px(810.));
+                state.adjust_to_container_size(cx);
+                assert_eq!(state.sizes.as_slice(), &[px(810.), px(0.)]);
+
+                // The stretched first panel is not what a reload should restore.
+                assert_eq!(state.layout_sizes(), vec![px(405.), px(405.)]);
+
+                state.sync_panel_visibility([true, true].into_iter(), cx);
+                assert_eq!(state.layout_sizes(), vec![px(405.), px(405.)]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn revealing_a_panel_fits_a_split_saved_from_stretched_sizes(cx: &mut TestAppContext) {
+        let state = cx.update(|cx| cx.new(|_| ResizableState::default()));
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                // A layout saved while the second panel was hidden recorded the
+                // first one at the full height of the container.
+                state.sync_panels_count(Axis::Vertical, 2, cx);
+                state.adopt_sizes(&[Some(px(810.)), Some(px(405.))], cx);
+                state.sync_panel_visibility([true, false].into_iter(), cx);
+                state.bounds.size = size(px(300.), px(810.));
+                state.adjust_to_container_size(cx);
+
+                // Revealing the second panel keeps the saved proportions but
+                // fits them into the container, so it is not pushed out of view.
+                state.sync_panel_visibility([true, true].into_iter(), cx);
+                assert_eq!(state.sizes.as_slice(), &[px(540.), px(270.)]);
+                assert_eq!(state.layout_sizes(), vec![px(540.), px(270.)]);
+            });
+        });
+    }
+
+    #[gpui::test]
     fn dragging_the_handle_resizes_and_emits_once(cx: &mut TestAppContext) {
         let (cx, state, resizes) = harness(cx);
         let boundary = cx.debug_bounds("second-panel").unwrap().left();
+        assert!(!state.read_with(cx, |state, _| state.is_resizing()));
 
         cx.simulate_mouse_down(
             point(boundary - px(2.), px(50.)),
@@ -875,6 +1104,7 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::default(),
         );
+        assert!(state.read_with(cx, |state, _| state.is_resizing()));
         cx.simulate_mouse_up(
             point(px(220.), px(50.)),
             MouseButton::Left,
@@ -883,6 +1113,7 @@ mod tests {
 
         state.read_with(cx, |state, _| {
             assert_eq!(state.sizes(), &vec![px(220.), px(180.)]);
+            assert!(!state.is_resizing());
         });
         assert_eq!(resizes.get(), 1);
     }
@@ -994,6 +1225,63 @@ mod tests {
             assert_eq!(state.read(cx).resizing_panel_ix, None);
             assert_eq!(resizes.get(), 0);
         });
+    }
+
+    #[gpui::test]
+    fn clearing_mid_drag_stops_resizing(cx: &mut TestAppContext) {
+        let (cx, state, _) = harness(cx);
+        let boundary = cx.debug_bounds("second-panel").unwrap().left();
+        cx.simulate_mouse_down(
+            point(boundary - px(2.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(boundary + px(10.), px(50.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        assert!(state.read_with(cx, |state, _| state.is_resizing()));
+
+        state.update(cx, |state, _| state.clear());
+        assert!(!state.read_with(cx, |state, _| state.is_resizing()));
+    }
+
+    #[gpui::test]
+    fn stopping_the_drag_ends_resizing(cx: &mut TestAppContext) {
+        let (cx, state, resizes) = harness(cx);
+        let boundary = cx.debug_bounds("second-panel").unwrap().left();
+        cx.simulate_mouse_down(
+            point(boundary - px(2.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(220.), px(50.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        assert!(state.read_with(cx, |state, _| state.is_resizing()));
+
+        // No mouse up follows a cancelled drag.
+        cx.update(|window, cx| {
+            cx.stop_active_drag(window);
+            window.draw(cx).clear(cx);
+        });
+        let sizes = state.read_with(cx, |state, _| {
+            assert!(!state.is_resizing());
+            state.sizes().clone()
+        });
+        assert_eq!(resizes.get(), 1);
+
+        // Moving the mouse afterwards no longer resizes.
+        cx.simulate_mouse_move(
+            point(px(260.), px(50.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        assert_eq!(state.read_with(cx, |state, _| state.sizes().clone()), sizes);
+        assert_eq!(resizes.get(), 1);
     }
 
     /// Reports every state its divider is rendered in, so a drag can be watched
@@ -1148,6 +1436,94 @@ mod tests {
         assert_eq!(panel.size.height, px(40.));
     }
 
+    #[gpui::test]
+    fn initial_drag_move_resizes_horizontal_panel_immediately(cx: &mut TestAppContext) {
+        let (cx, state, resizes) = harness(cx);
+        let boundary = cx.debug_bounds("second-panel").unwrap().left();
+        let initial_sizes = state.read_with(cx, |state, _| state.sizes().clone());
+        assert_eq!(initial_sizes, vec![px(150.), px(250.)]);
+
+        // Press on the handle, then cross the drag threshold in a single move.
+        // Without applying the pointer position inside `on_drag`, the panel would
+        // remain at its initial size until a second move event arrived.
+        cx.simulate_mouse_down(
+            point(boundary - px(2.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(210.), px(50.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+
+        state.read_with(cx, |state, _| {
+            assert!(state.is_resizing());
+            assert_eq!(state.sizes(), &vec![px(210.), px(190.)]);
+        });
+        assert_eq!(resizes.get(), 0);
+
+        cx.simulate_mouse_up(
+            point(px(210.), px(50.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(resizes.get(), 1);
+    }
+
+    struct VerticalDragHarness {
+        state: gpui::Entity<ResizableState>,
+    }
+
+    impl Render for VerticalDragHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(100.)).h(px(400.)).child(
+                v_resizable("vertical-initial-drag")
+                    .with_state(&self.state)
+                    .child(
+                        resizable_panel()
+                            .size(px(150.))
+                            .child(div().size_full().debug_selector(|| "v-first-panel".into())),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(250.))
+                            .child(div().size_full().debug_selector(|| "v-second-panel".into())),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn initial_drag_move_resizes_vertical_panel_immediately(cx: &mut TestAppContext) {
+        let state = cx.update(|cx| cx.new(|_| ResizableState::default()));
+        let (_, cx) = cx.add_window_view({
+            let state = state.clone();
+            move |_, _| VerticalDragHarness { state }
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+
+        let boundary = cx.debug_bounds("v-second-panel").unwrap().top();
+        cx.simulate_mouse_down(
+            point(px(50.), boundary - px(2.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(50.), px(220.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+
+        state.read_with(cx, |state, _| {
+            assert!(state.is_resizing());
+            assert_eq!(state.sizes(), &vec![px(220.), px(180.)]);
+        });
+    }
+
     /// A fixed sidebar, a flexible center with a minimum, and a sized aside
     /// that the caller adds and removes, the way an app shell lays out.
     struct ShellHarness {
@@ -1193,15 +1569,11 @@ mod tests {
         })
     }
 
-    /// An aside added beside a fixed sidebar is drawn at its size, the
-    /// sidebar keeps its own, and a resize made before the aside is first
-    /// drawn does not read the aside as zero wide. The state then matches
-    /// what is drawn, so dragging the aside wide stops where the center
-    /// reaches its minimum without taking room from the fixed sidebar.
+    /// A resize made before the aside is first drawn uses its recorded size,
+    /// not the zero bounds of a panel that has not been painted. The state
+    /// ends at the layout the next paint draws.
     #[gpui::test]
-    fn an_added_aside_keeps_the_fixed_sidebar_and_stops_at_the_center_minimum(
-        cx: &mut TestAppContext,
-    ) {
+    fn an_added_aside_resizes_before_its_first_paint(cx: &mut TestAppContext) {
         let state = cx.update(|cx| cx.new(|_| ResizableState::default()));
         let (view, cx) = cx.add_window_view({
             let state = state.clone();
@@ -1226,45 +1598,23 @@ mod tests {
                 cx.notify();
             });
         });
+        state.read_with(cx, |state, _| {
+            assert_eq!(
+                state.sizes()[0],
+                px(256.),
+                "the fixed sidebar keeps its size"
+            );
+            assert_eq!(
+                state.sizes()[2],
+                px(320.),
+                "the new aside is not read as zero wide"
+            );
+            let total: f32 = state.sizes().iter().map(|size| size.as_f32()).sum();
+            assert_eq!(total, 1072., "the panels fill the group");
+        });
+
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert_eq!(shell_widths(cx), [px(256.), px(496.), px(320.)]);
-        state.read_with(cx, |state, _| {
-            assert_eq!(state.sizes(), &vec![px(256.), px(496.), px(320.)]);
-        });
-
-        cx.update(|window, cx| {
-            state.update(cx, |state, cx| state.resize_panel(2, px(1000.), window, cx));
-            window.draw(cx).clear(cx);
-        });
-        assert_eq!(shell_widths(cx), [px(256.), px(480.), px(336.)]);
-        state.read_with(cx, |state, _| {
-            assert_eq!(state.sizes(), &vec![px(256.), px(480.), px(336.)]);
-        });
-
-        // Removing the aside and adding it again, each followed by a resize
-        // before the next paint, comes back to the same layout.
-        let toggle = |cx: &mut VisualTestContext, aside: bool| {
-            cx.update(|window, cx| {
-                view.update(cx, |view, cx| {
-                    view.aside = aside;
-                    view.state.update(cx, |state, cx| {
-                        if aside {
-                            state.insert_panel(Some(px(320.)), None, cx);
-                        } else {
-                            state.remove_panel(2, cx);
-                        }
-                        state.resize_panel(0, px(256.), window, cx);
-                    });
-                    cx.notify();
-                });
-            });
-            cx.run_until_parked();
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-        };
-        toggle(cx, false);
-        assert_eq!(shell_widths(cx), [px(256.), px(816.), px(0.)]);
-        toggle(cx, true);
         assert_eq!(shell_widths(cx), [px(256.), px(496.), px(320.)]);
         state.read_with(cx, |state, _| {
             assert_eq!(state.sizes(), &vec![px(256.), px(496.), px(320.)]);

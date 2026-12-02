@@ -13,7 +13,9 @@ mod state;
 
 pub use conflict::{DiffConflict, DiffConflictResolution};
 pub use decoration::{DiffDecoration, DiffGutterMarker, DiffSpanHighlight};
-pub use document::{DiffFile, DiffFileStatus, DiffLinePosition, DiffLineRange, DiffSide};
+pub use document::{
+    DiffFile, DiffFileStatus, DiffLinePosition, DiffLineRange, DiffSide, DiffTextPosition,
+};
 pub use parser::{DiffParseError, DiffParseOptions};
 pub use presentation::DiffInlineUnit;
 pub use state::{DiffEvent, DiffState};
@@ -21,11 +23,11 @@ pub use state::{DiffEvent, DiffState};
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, Axis, ClickEvent, ClipboardItem, Context, ElementId, Entity, Focusable as _,
-    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListOffset,
-    MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, TextRun, Window, div, list, point,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Axis, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
+    Focusable as _, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ListOffset, ListState, MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, TextRun, Window, div, list,
+    point, prelude::FluentBuilder as _, px,
 };
 use gpui_base::TestSupportExt as _;
 use rust_i18n::t;
@@ -196,6 +198,9 @@ type MarkerRenderer = Rc<dyn Fn(&DiffGutterMarker, &mut Window, &mut App) -> Any
 type RangeHandler = Rc<dyn Fn(&DiffLineRange, &mut Window, &mut App)>;
 type ClickHandler = Rc<dyn Fn(&DiffLinePosition, &ClickEvent, &mut Window, &mut App)>;
 type HoverHandler = Rc<dyn Fn(Option<&DiffLinePosition>, &mut Window, &mut App)>;
+type TextHoverHandler =
+    Rc<dyn Fn(Option<&DiffTextPosition>, gpui::Modifiers, &mut Window, &mut App)>;
+type TextClickHandler = Rc<dyn Fn(&DiffTextPosition, &ClickEvent, &mut Window, &mut App) -> bool>;
 
 #[derive(Default)]
 struct HeaderSlots {
@@ -226,6 +231,7 @@ pub struct Diff {
     line_number: bool,
     syntax_highlight: bool,
     header_visible: bool,
+    sticky_header: bool,
     hover_highlight: DiffHoverHighlight,
     hunk_separator: DiffHunkSeparator,
     change_indicator: DiffChangeIndicator,
@@ -242,6 +248,9 @@ pub struct Diff {
     on_add_annotation: Option<RangeHandler>,
     on_line_click: Option<ClickHandler>,
     on_line_hover: Option<HoverHandler>,
+    on_text_hover: Option<TextHoverHandler>,
+    on_text_click: Option<TextClickHandler>,
+    text_cursor: Option<gpui::CursorStyle>,
 }
 
 fn file_renderer<F, E>(render: F) -> FileRenderer
@@ -260,6 +269,7 @@ impl Diff {
             line_number: true,
             syntax_highlight: true,
             header_visible: true,
+            sticky_header: true,
             hover_highlight: DiffHoverHighlight::default(),
             hunk_separator: DiffHunkSeparator::default(),
             change_indicator: DiffChangeIndicator::default(),
@@ -276,6 +286,9 @@ impl Diff {
             on_add_annotation: None,
             on_line_click: None,
             on_line_hover: None,
+            on_text_hover: None,
+            on_text_click: None,
+            text_cursor: None,
         }
     }
     /// Shows the original and modified line-number lanes. Default is true.
@@ -291,6 +304,12 @@ impl Diff {
     /// Shows a header above each file. Default is true.
     pub fn header_visible(mut self, visible: bool) -> Self {
         self.header_visible = visible;
+        self
+    }
+    /// Keeps the top file's header pinned over the list while its content
+    /// scrolls; the next file's header pushes it out. Default is true.
+    pub fn sticky_header(mut self, sticky: bool) -> Self {
+        self.sticky_header = sticky;
         self
     }
     /// Emphasizes the line, its number, or both under the pointer. Default is none.
@@ -496,6 +515,8 @@ impl Diff {
         self
     }
     /// Handles a click on a line's code, outside a text-selection drag.
+    /// A click that [`Self::on_text_click`] claims does not reach this
+    /// handler.
     pub fn on_line_click<F>(mut self, handler: F) -> Self
     where
         F: Fn(&DiffLinePosition, &ClickEvent, &mut Window, &mut App) + 'static,
@@ -509,6 +530,36 @@ impl Diff {
         F: Fn(Option<&DiffLinePosition>, &mut Window, &mut App) + 'static,
     {
         self.on_line_hover = Some(Rc::new(handler));
+        self
+    }
+    /// Reports the character under the pointer and the held modifiers, or
+    /// `None` when the pointer is over no source text. Fires as the pointer
+    /// moves and, while the diff has focus, when a modifier goes down or up
+    /// with the pointer at rest - so a link can light up on the key alone.
+    pub fn on_text_hover<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(Option<&DiffTextPosition>, gpui::Modifiers, &mut Window, &mut App) + 'static,
+    {
+        self.on_text_hover = Some(Rc::new(handler));
+        self
+    }
+    /// Handles a click on a character of source text, outside a
+    /// text-selection drag. The text handler runs first and its return
+    /// value decides who wins: true claims the click and
+    /// [`Self::on_line_click`] is not called for it; false lets the click
+    /// fall through to the line handler. A click that lands on no
+    /// character goes to the line handler directly.
+    pub fn on_text_click<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&DiffTextPosition, &ClickEvent, &mut Window, &mut App) -> bool + 'static,
+    {
+        self.on_text_click = Some(Rc::new(handler));
+        self
+    }
+    /// The pointer shown over source text, such as a pointing hand while
+    /// the hovered span is a link.
+    pub fn text_cursor(mut self, cursor: gpui::CursorStyle) -> Self {
+        self.text_cursor = Some(cursor);
         self
     }
 }
@@ -628,6 +679,8 @@ fn render_diff(
         on_add_annotation: props.on_add_annotation,
         on_line_click: props.on_line_click,
         on_line_hover: props.on_line_hover,
+        on_text_click: props.on_text_click,
+        text_cursor: props.text_cursor,
         selection: state.selection().clone(),
         selected_lines: state.selected_lines(),
         selected: state.selected_span(),
@@ -638,6 +691,42 @@ fn render_diff(
     let scrollbar = state.list().clone();
     let horizontal = state.horizontal_scroll().clone();
     let has_rows = !rows.is_empty();
+    // The header of the file whose content meets the viewport top stays
+    // pinned over the list, so a long file keeps its name and controls in
+    // view; the next file's header pushes it out.
+    let pinned = (props.sticky_header && props.header_visible && has_rows)
+        .then(|| {
+            pinned_file(
+                rows.as_slice(),
+                state.header_rows(),
+                scrollbar.logical_scroll_top(),
+            )
+        })
+        .flatten()
+        .map(|file| {
+            let next_header = state.header_rows().get(file + 1).copied();
+            let slide = pinned_slide(next_header, state.pinned_bar_height(), &scrollbar);
+            let placement = HeaderPlacement::resolve(state, code.files[file].path());
+            // The bar must be opaque over the rows it covers, with whatever
+            // background the application gave the Diff itself.
+            let background = props
+                .style
+                .background
+                .clone()
+                .unwrap_or_else(|| cx.theme().background.into());
+            let entity = cx.entity();
+            render_pinned_header(
+                file,
+                content_width,
+                slide,
+                placement,
+                background,
+                entity,
+                &code,
+                window,
+                cx,
+            )
+        });
     let label = match state.files() {
         [file] => t!("Diff.Viewer", name = file.path().as_str()).to_string(),
         files => t!("Diff.ViewerFiles", count = files.len()).to_string(),
@@ -670,11 +759,13 @@ fn render_diff(
                     .w(content_width)
                     .h_full(),
                 ))
+                .children(pinned)
                 .into_any_element(),
             scrollbar.clone(),
             horizontal.clone(),
             state.selection().clone(),
             state.geometry().clone(),
+            props.on_text_hover.clone(),
         ))
         .when(has_rows && !soft_wrap, |this| {
             this.child(
@@ -793,6 +884,7 @@ fn render_diff(
             gpui::canvas(
                 {
                     let state = cx.entity();
+                    let sticky = props.sticky_header && props.header_visible;
                     move |bounds, _, cx| {
                         state.update(cx, |state, cx| {
                             // Runs after the list's prepaint, which drops
@@ -806,7 +898,7 @@ fn render_diff(
                                 let painted = state.geometry().borrow().painted_width();
                                 code_width(painted, gutter_width, lane_width, rem, mode)
                             };
-                            if state.record_paint(bounds.size, painted) || rehinted {
+                            if state.record_paint(bounds.size, painted, sticky) || rehinted {
                                 cx.notify();
                             }
                         });
@@ -820,6 +912,21 @@ fn render_diff(
         .test_support()
         .track_focus(&state.focus_handle(cx))
         .key_context("Diff")
+        // A key alone changes what the pointer is over: with it held, the
+        // word beneath may be a link. Heard only while the diff has focus.
+        .when_some(props.on_text_hover, |this, handler| {
+            let geometry = state.geometry().clone();
+            this.on_modifiers_changed(move |event, window, cx| {
+                // The borrow ends before the handler runs: it may repaint,
+                // which rebuilds the geometry.
+                let hover = geometry
+                    .borrow()
+                    .text_hover_after(window.mouse_position(), event.modifiers);
+                if let Some(hit) = hover {
+                    handler(hit.as_ref(), event.modifiers, window, cx);
+                }
+            })
+        })
         .role(gpui::accesskit::Role::Document)
         .aria_label(label);
     v_flex()
@@ -881,6 +988,8 @@ struct CodePresentation {
     on_add_annotation: Option<RangeHandler>,
     on_line_click: Option<ClickHandler>,
     on_line_hover: Option<HoverHandler>,
+    on_text_click: Option<TextClickHandler>,
+    text_cursor: Option<gpui::CursorStyle>,
     selection: gpui_base::TextSelectionHandle,
     selected_lines: Option<DiffLineRange>,
     selected: Option<SelectedLines>,
@@ -1245,10 +1354,116 @@ fn render_file_header(
             .children(file_annotations(file, code, window, cx))
             .into_any_element();
     }
+    let placement = HeaderPlacement::resolve(code.state.read(cx), code.files[file].path());
+    // Only the row is observed; the pinned copy shares its id and would
+    // make the header ambiguous to test queries.
+    file_header_bar(file, code, placement, window, cx)
+        .children(file_annotations(file, code, window, cx))
+        .test_support()
+        .into_any_element()
+}
+
+/// What the header bar reads from the diff state, resolved by the caller: the
+/// bar renders both inside the list, where the state entity is readable, and
+/// inside the state's own render pass, where reading the entity would panic.
+#[derive(Clone, Copy)]
+struct HeaderPlacement {
+    /// Cancels the horizontal strip's offset so the bar stays in the viewport.
+    pin: Pixels,
+    viewport: Pixels,
+    collapsed: bool,
+}
+
+impl HeaderPlacement {
+    fn resolve(state: &DiffState, path: &str) -> Self {
+        Self {
+            pin: -state.horizontal_scroll().offset().x,
+            viewport: state.viewport().width,
+            collapsed: state.is_file_collapsed(path),
+        }
+    }
+}
+
+/// The file whose header is pinned over the viewport: the owner of the row at
+/// the viewport top, once its own header row has scrolled out above it.
+fn pinned_file(rows: &[DisplayRow], header_rows: &[usize], top: ListOffset) -> Option<usize> {
+    let file = rows.get(top.item_ix)?.file();
+    let header_ix = *header_rows.get(file)?;
+    (top.item_ix > header_ix || top.offset_in_item > px(0.)).then_some(file)
+}
+
+/// How far the next file's header has pushed the pinned bar up and out. The
+/// push spans the bar's own painted height, not the header row's, which the
+/// file's annotation cards can stretch far below the bar; until a bar has
+/// been painted the pinned bar swaps without the slide.
+fn pinned_slide(next_header: Option<usize>, bar: Option<Pixels>, list: &ListState) -> Pixels {
+    let (Some(bounds), Some(bar)) = (next_header.and_then(|ix| list.bounds_for_item(ix)), bar)
+    else {
+        return px(0.);
+    };
+    let gap = bounds.top() - list.viewport_bounds().top();
+    if gap < bar { gap - bar } else { px(0.) }
+}
+
+/// The pinned copy of `file`'s header bar, without the file's annotation
+/// cards.
+#[allow(clippy::too_many_arguments)]
+fn render_pinned_header(
+    file: usize,
+    strip_width: Pixels,
+    slide: Pixels,
+    placement: HeaderPlacement,
+    background: gpui::Fill,
+    state: Entity<DiffState>,
+    code: &Rc<CodePresentation>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    // The clip box spans the strip and hides the part the slide pushes above
+    // the viewport; without it the bar would paint over whatever sits there.
+    div()
+        .id(("diff-pinned-header", file))
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(strip_width)
+        .overflow_hidden()
+        .child(
+            file_header_bar(file, code, placement, window, cx)
+                .mt(slide)
+                .bg(background)
+                .child(
+                    // The slide and the scroll clearance span the bar's
+                    // painted height, which only the frame knows.
+                    gpui::canvas(
+                        move |bounds, _, cx| {
+                            state.update(cx, |state, _| {
+                                state.record_pinned_bar(bounds.size.height);
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The header strip shared between a file's header row and its pinned copy;
+/// the row appends the file's annotation cards, the pinned copy must not
+/// repeat them.
+fn file_header_bar(
+    file: usize,
+    code: &CodePresentation,
+    placement: HeaderPlacement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
     let document = &code.files[file];
     let foreground = cx.theme().muted_foreground;
     let border = cx.theme().border;
-    let collapsed = code.state.read(cx).is_file_collapsed(document.path());
+    let collapsed = placement.collapsed;
     let content = if let Some(render) = &code.header.content {
         render(document, window, cx)
     } else {
@@ -1310,12 +1525,10 @@ fn render_file_header(
     // and the file's annotations must never leave the viewport: they take
     // the viewport's width and cancel the strip's offset. Before the first
     // paint the viewport is unknown; the row's own width stands in.
-    let scrolled = code.state.read(cx);
-    let pin = -scrolled.horizontal_scroll().offset().x;
-    let viewport = scrolled.viewport().width;
+    let pin = placement.pin;
+    let viewport = placement.viewport;
     v_flex()
         .id("file-header")
-        .test_support()
         .map(|this| {
             if viewport > px(0.) {
                 this.w(viewport).ml(pin)
@@ -1357,8 +1570,6 @@ fn render_file_header(
                 )
                 .child(div().flex_1().min_w_0().child(content)),
         )
-        .children(file_annotations(file, code, window, cx))
-        .into_any_element()
 }
 
 fn file_annotations(
@@ -1665,6 +1876,11 @@ fn line_highlights(
                             .unwrap_or_else(|| cx.theme().warning.opacity(0.5)),
                     ),
                     color: span.foreground(),
+                    underline: span.is_underlined().then(|| gpui::UnderlineStyle {
+                        thickness: px(1.),
+                        color: span.foreground(),
+                        wavy: false,
+                    }),
                     ..Default::default()
                 },
             ));
@@ -1891,8 +2107,9 @@ fn code_line(
             }
         })
         .when_some(split_offset, |this, offset| this.relative().left(-offset))
+        // A `Label` node is named by its value, not its label.
         .role(gpui::accesskit::Role::Label)
-        .aria_label(source_line.text().clone())
+        .aria_value(source_line.text().clone())
         .aria_description(
             t!(
                 if changed {
@@ -1909,19 +2126,36 @@ fn code_line(
             )
             .to_string(),
         )
-        .when_some(code.on_line_click.clone(), |this, handler| {
-            let position = position.clone();
-            this.on_click(move |event, window, cx| {
-                // A drag selects text; only a stationary press is a click.
-                if let ClickEvent::Mouse(mouse) = event {
-                    let moved = mouse.up.position - mouse.down.position;
-                    if moved.x.abs() > px(3.) || moved.y.abs() > px(3.) {
-                        return;
+        .when_some(code.text_cursor, |this, cursor| this.cursor(cursor))
+        .when(
+            code.on_line_click.is_some() || code.on_text_click.is_some(),
+            |this| {
+                let position = position.clone();
+                let line_click = code.on_line_click.clone();
+                let text_click = code.on_text_click.clone();
+                let geometry = code.geometry.clone();
+                this.on_click(move |event, window, cx| {
+                    // A drag selects text; only a stationary press is a click.
+                    if let ClickEvent::Mouse(mouse) = event {
+                        let moved = mouse.up.position - mouse.down.position;
+                        if moved.x.abs() > px(3.) || moved.y.abs() > px(3.) {
+                            return;
+                        }
+                        // The borrow ends before the handler runs: it
+                        // may repaint, which rebuilds the geometry.
+                        let hit = geometry.borrow().text_at(mouse.up.position);
+                        if let (Some(handler), Some(hit)) = (&text_click, hit)
+                            && handler(&hit, event, window, cx)
+                        {
+                            return;
+                        }
                     }
-                }
-                handler(&position, event, window, cx)
-            })
-        })
+                    if let Some(handler) = &line_click {
+                        handler(&position, event, window, cx)
+                    }
+                })
+            },
+        )
         .child(text);
     h_flex()
         .id("line-row")
@@ -2121,6 +2355,8 @@ mod decoration_tests;
 mod header_tests;
 #[cfg(test)]
 mod newline_tests;
+#[cfg(test)]
+mod pointer_tests;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]

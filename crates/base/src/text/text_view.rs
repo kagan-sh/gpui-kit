@@ -3,12 +3,13 @@ use std::{ops::Range, rc::Rc, sync::Arc};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, ContentMask, Element, ElementId, Entity, Global,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
-    LayoutId, MouseButton, ParentElement, Pixels, Refineable as _, SharedString, StyleRefinement,
-    Styled, Window, div, point, px,
+    GlobalElementId, Hitbox, HitboxBehavior, Img, InspectorElementId, InteractiveElement,
+    IntoElement, LayoutId, MouseButton, ParentElement, Pixels, Refineable as _, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div, point, px,
 };
 
 use crate::StyledExt;
+use crate::input::a11y_text::A11yTextRuns;
 use crate::text::TextViewFormat;
 use crate::text::markdown_ext::{MarkdownExtensions, MarkdownNode, MarkdownPlugin};
 use crate::text::node::{CodeBlock, TableData};
@@ -193,6 +194,28 @@ impl TaskToggleEvent {
 /// Kept by the element only, so unlike the handlers the state carries, it
 /// may hold a `ScrollHandle`.
 pub(crate) type RevealHandlerFn = dyn Fn(Bounds<Pixels>, &mut Window, &mut App);
+
+/// Make a linked image activate its link on primary and auxiliary clicks.
+pub(super) fn linked_image(
+    image: Stateful<Img>,
+    url: SharedString,
+    click_handler: Option<Arc<LinkClickHandlerFn>>,
+) -> Stateful<Img> {
+    let aux_url = url.clone();
+    let aux_handler = click_handler.clone();
+    image
+        .cursor_pointer()
+        .on_click(move |event, window, cx| {
+            TextSelection::end(window, cx);
+            cx.stop_propagation();
+            handle_link_click(&click_handler, url.clone(), event.clone(), window, cx);
+        })
+        .on_aux_click(move |event, window, cx| {
+            TextSelection::end(window, cx);
+            cx.stop_propagation();
+            handle_link_click(&aux_handler, aux_url.clone(), event.clone(), window, cx);
+        })
+}
 
 pub(crate) fn handle_link_click(
     handler: &Option<Arc<LinkClickHandlerFn>>,
@@ -698,15 +721,6 @@ impl TextView {
     }
 }
 
-#[cfg(not(feature = "gpui-fast"))]
-impl IntoElement for TextView {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 pub struct TextViewLayoutState {
     state: Entity<TextViewState>,
     element: AnyElement,
@@ -720,6 +734,9 @@ pub struct TextViewPrepaintState {
     clip_bottom: Option<Pixels>,
     /// The touch handles this view owns, with their hitboxes.
     touch_handles: crate::TouchHandleLayout,
+    /// The rendered text for the accessibility tree, captured only while an
+    /// assistive client is connected.
+    a11y_text_runs: Option<Rc<A11yTextRuns>>,
 }
 
 /// Absorbs sub-pixel layout jitter: a line ending within a pixel of the box
@@ -814,6 +831,22 @@ impl Element for TextView {
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
         None
+    }
+
+    /// A document whose text runs carry the rendered body, so a screen reader
+    /// reads the text itself and not only the controls inside it.
+    fn a11y_role(&self) -> Option<gpui::Role> {
+        Some(gpui::Role::Document)
+    }
+
+    fn a11y_synthetic_children(
+        &mut self,
+        prepaint: &mut Self::PrepaintState,
+        builder: &mut gpui::A11ySubtreeBuilder,
+    ) {
+        if let Some(runs) = &prepaint.a11y_text_runs {
+            runs.push(builder);
+        }
     }
 
     fn request_layout(
@@ -1071,10 +1104,18 @@ impl Element for TextView {
         } else {
             crate::TouchHandleLayout::default()
         };
+        let a11y_text_runs = window
+            .is_a11y_active()
+            .then(|| {
+                let scale = window.scale_factor();
+                state.update(cx, |state, _| state.accessibility_text_runs(scale))
+            })
+            .flatten();
         TextViewPrepaintState {
             hitbox,
             clip_bottom,
             touch_handles,
+            a11y_text_runs,
         }
     }
 
@@ -2253,6 +2294,79 @@ mod tests {
         }
     }
 
+    /// A cell shorter than its row is drawn in the middle of the row, as
+    /// browsers draw a table cell (`vertical-align: middle`).
+    #[gpui::test]
+    fn table_cell_content_is_vertically_centered_in_a_taller_row(cx: &mut TestAppContext) {
+        struct TallRowRoot {
+            text_view: Entity<TextViewState>,
+        }
+
+        impl Render for TallRowRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(260.))
+                    .underline()
+                    .child(TextView::new(&self.text_view))
+            }
+        }
+
+        cx.update(crate::init);
+        let (_root, cx) = cx.add_window_view(|_, cx| TallRowRoot {
+            text_view: cx.new(|cx| {
+                TextViewState::markdown(
+                    "| Name | Notes |\n| --- | --- |\n| x | one two three four five six seven eight nine ten eleven twelve |",
+                    cx,
+                )
+            }),
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let underlines = cx.update(|window, _| {
+            let scale_factor = window.scale_factor();
+            window
+                .painted_underlines()
+                .into_iter()
+                .map(|underline| underline.bounds.map(|value| px(value.0 / scale_factor)))
+                .collect::<Vec<_>>()
+        });
+        let header_bottom = underlines
+            .iter()
+            .map(|underline| underline.bottom())
+            .min()
+            .expect("the header is underlined");
+        let body = underlines
+            .iter()
+            .filter(|underline| underline.top() > header_bottom + px(4.))
+            .collect::<Vec<_>>();
+        let short = body
+            .iter()
+            .min_by(|a, b| a.left().partial_cmp(&b.left()).expect("finite bounds"))
+            .expect("the short cell is underlined");
+        let notes = body
+            .iter()
+            .filter(|underline| underline.left() > short.right())
+            .collect::<Vec<_>>();
+        let first = notes
+            .iter()
+            .map(|u| u.top())
+            .min()
+            .expect("notes are drawn");
+        let last = notes
+            .iter()
+            .map(|u| u.top())
+            .max()
+            .expect("notes are drawn");
+        assert!(last > first + px(10.), "the notes must wrap: {notes:?}");
+        let middle = (first + last) / 2.;
+        assert!(
+            (short.top() - middle).abs() < px(2.),
+            "the short cell {short:?} must be in the middle of the row's lines {notes:?}"
+        );
+    }
+
     struct CellSelectionTestRoot {
         text_view: Entity<TextViewState>,
         scrollable: bool,
@@ -2400,11 +2514,10 @@ mod tests {
 
     impl InlineImageTextViewTestRoot {
         fn new(cx: &mut Context<Self>) -> Self {
+            // No alt text: the test client cannot fetch the image, and a
+            // broken image with alt text is as wide as that text.
             let text_view = cx.new(|cx| {
-                TextViewState::markdown(
-                    "Build Status ![inline image](https://example.com/image.svg) after",
-                    cx,
-                )
+                TextViewState::markdown("Build Status ![](https://example.com/image.svg) after", cx)
             });
             Self { text_view }
         }
@@ -3769,10 +3882,12 @@ mod tests {
 
             let (quad, scale) = window.update(|_, window, _| {
                 let head: gpui::Background = gpui::rgb(HEAD_BACKGROUND).into();
+                // GPUI paints a rounded quad as a square interior plus edge
+                // strips; only the strips carry the corner radii.
                 let quad = window
                     .painted_quads()
                     .into_iter()
-                    .find(|quad| quad.background == head)
+                    .find(|quad| quad.background == head && quad.corner_radii != Default::default())
                     .unwrap_or_else(|| panic!("{mode}: the header background quad is painted"));
                 (quad, window.scale_factor())
             });
