@@ -926,7 +926,7 @@ impl Element for WebViewElement {
                 async_cx,
             )) = painted
             {
-                windows::paint_cursor_for_page(
+                windows_composition::paint_cursor_for_page(
                     &page_cursor,
                     &current_cursor,
                     &pointer_over,
