@@ -279,6 +279,7 @@ pub struct TextView {
     reveal_handler: Option<Rc<RevealHandlerFn>>,
     markdown_extensions: Arc<MarkdownExtensions>,
     motion: Option<TextViewMotion>,
+    selection_order: Option<u64>,
 }
 
 /// A plugin that can configure a [`TextView`].
@@ -319,6 +320,7 @@ impl TextView {
             style: StyleRefinement::default(),
             selectable: true,
             selection_format: SelectionFormat::default(),
+            selection_order: None,
             scrollable: false,
             max_lines: None,
             code_block_actions: None,
@@ -349,6 +351,7 @@ impl TextView {
             state: None,
             selectable: true,
             selection_format: SelectionFormat::default(),
+            selection_order: None,
             scrollable: false,
             max_lines: None,
             code_block_actions: None,
@@ -379,6 +382,7 @@ impl TextView {
             state: None,
             selectable: true,
             selection_format: SelectionFormat::default(),
+            selection_order: None,
             scrollable: false,
             max_lines: None,
             code_block_actions: None,
@@ -446,6 +450,13 @@ impl TextView {
     /// the I-beam still shows while a drag selection is in progress.
     pub fn selectable(mut self, selectable: bool) -> Self {
         self.selectable = selectable;
+        self
+    }
+
+    /// Places this view in the order a document reads, as the plain runs beside it do, instead
+    /// of the order the frame painted it in.
+    pub fn selection_order(mut self, order: u64) -> Self {
+        self.selection_order = Some(order);
         self
     }
 
@@ -966,6 +977,9 @@ impl Element for TextView {
                 state.set_motion(motion.clone());
             }
             state.selectable = self.selectable;
+            state
+                .selection_adapter
+                .set_document_order(self.selection_order);
             state.hover_cursor = self.style.mouse_cursor;
             state.selection_format = self.selection_format;
             state.scrollable = self.scrollable;

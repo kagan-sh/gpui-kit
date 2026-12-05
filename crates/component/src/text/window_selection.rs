@@ -6,7 +6,7 @@ mod tests {
         text::{TextView, TextViewState},
     };
     use gpui::{
-        App, AppContext as _, Bounds, Context, Element, ElementId, Entity, FocusHandle,
+        AnyElement, App, AppContext as _, Bounds, Context, Element, ElementId, Entity, FocusHandle,
         GlobalElementId, Hitbox, InspectorElementId, InteractiveElement as _, IntoElement,
         LayoutId, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels,
         Render, SharedString, Styled as _, StyledText, TestAppContext, VisualTestContext, Window,
@@ -1387,6 +1387,77 @@ mod tests {
         assert_eq!(
             text.trim(),
             "Build **status** ![img](https://example.com/i.svg) after text"
+        );
+    }
+
+    /// Five runs in reading order, three plain and two `TextView`s. Paint order numbers the two
+    /// views 1 and 2, so only the given order can put each run where it reads.
+    struct OrderedMixedView {
+        first: TextSelectionHandle,
+        third: TextSelectionHandle,
+        fifth: TextSelectionHandle,
+        second: Entity<TextViewState>,
+        fourth: Entity<TextViewState>,
+    }
+
+    impl OrderedMixedView {
+        fn new(cx: &mut Context<Self>) -> Self {
+            Self {
+                first: TextSelectionHandle::new("", cx),
+                third: TextSelectionHandle::new("", cx),
+                fifth: TextSelectionHandle::new("", cx),
+                second: cx.new(|cx| TextViewState::markdown("two", cx)),
+                fourth: cx.new(|cx| TextViewState::markdown("four", cx)),
+            }
+        }
+    }
+
+    impl Render for OrderedMixedView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row = |run: AnyElement| div().h(px(30.)).child(run);
+            div()
+                .size_full()
+                .pt(px(10.))
+                .child(row(PlainSelectableText::new(self.first.clone(), "one")
+                    .document_order(5)
+                    .into_any_element()))
+                .child(row(TextView::new(&self.second)
+                    .selectable(true)
+                    .selection_order(6)
+                    .into_any_element()))
+                .child(row(PlainSelectableText::new(self.third.clone(), "three")
+                    .document_order(7)
+                    .into_any_element()))
+                .child(row(TextView::new(&self.fourth)
+                    .selectable(true)
+                    .selection_order(8)
+                    .into_any_element()))
+                .child(row(PlainSelectableText::new(self.fifth.clone(), "five")
+                    .document_order(9)
+                    .into_any_element()))
+        }
+    }
+
+    #[gpui::test]
+    fn ordered_plain_and_view_runs_copy_in_the_order_they_are_given(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let content = cx.new(OrderedMixedView::new);
+            Root::new(content, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        drag(cx, point(px(1.), px(20.)), point(px(300.), px(140.)));
+
+        let text = window_selected_text(cx);
+        assert_eq!(
+            text.trim(),
+            "one\ntwo\n\nthree\nfour\n\nfive",
+            "got: {text:?}"
         );
     }
 

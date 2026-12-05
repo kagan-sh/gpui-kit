@@ -108,6 +108,12 @@ impl TextView {
         self.inner = self.inner.selectable(value);
         self
     }
+    /// Places this view in the order a document reads, as the plain runs beside it do,
+    /// instead of the order the frame painted it in.
+    pub fn selection_order(mut self, order: u64) -> Self {
+        self.inner = self.inner.selection_order(order);
+        self
+    }
     /// Refines inline code typography, background, border, radius, and padding
     /// over the resolved theme or explicit style. Other layout properties are
     /// ignored. Unspecified properties are inherited.

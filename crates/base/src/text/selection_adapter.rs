@@ -91,6 +91,9 @@ pub(super) struct TextViewSelectionAdapter {
     /// state: reporting it is not a change of the view.
     frame: Rc<RefCell<PaintedText>>,
     layout_revision: Option<usize>,
+    /// The place this view keeps among the runs of one document, when it is
+    /// not the order its paint happened to arrive in.
+    document_order: Option<u64>,
 }
 
 /// The text a [`TextViewSelectionAdapter`]'s view painted this frame.
@@ -289,7 +292,13 @@ impl TextViewSelectionAdapter {
             selection,
             frame,
             layout_revision: None,
+            document_order: None,
         }
+    }
+
+    /// Places this view in the order a document reads, instead of in paint order.
+    pub(super) fn set_document_order(&mut self, order: Option<u64>) {
+        self.document_order = order;
     }
 
     pub(super) fn update_layout_revision(&mut self, revision: usize, is_selecting: bool) -> bool {
@@ -354,10 +363,13 @@ impl TextViewSelectionAdapter {
         self.selection.set_hit_test_runs(&frame.text_runs, cx);
         let registration = TextSelectionRegistration::new(hitbox, bounds)
             .with_scroll_offset(scroll_offset)
-            .in_paint_order()
             .with_text_bounds(frame.text_bounds.clone())
             .with_self_scroll(self_scroll)
             .with_rendered_element(&self.selection, window, cx);
+        let registration = match self.document_order {
+            Some(order) => registration.with_document_order(order),
+            None => registration.in_paint_order(),
+        };
         let registration = match frame.selection_edges {
             Some((start, end)) => registration.with_selection_edges(start, end),
             None => registration,
