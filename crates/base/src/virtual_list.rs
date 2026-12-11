@@ -122,7 +122,7 @@ impl VirtualListScrollHandle {
     /// Scrolls to the bottom of the list.
     pub fn scroll_to_bottom(&self) {
         let items_count = self.state.borrow().items_count;
-        self.scroll_to_item(items_count.saturating_sub(1), ScrollStrategy::Top);
+        self.scroll_to_item(items_count.saturating_sub(1), ScrollStrategy::Bottom);
     }
 }
 
@@ -297,6 +297,20 @@ impl VirtualList {
                     scroll_offset.x = content_bounds.left() + content_bounds.size.width.half()
                         - bounds.left()
                         - bounds.size.width.half()
+                }
+            }
+            ScrollStrategy::Top => {
+                if self.axis.is_vertical() {
+                    scroll_offset.y = content_bounds.top() - bounds.top();
+                } else {
+                    scroll_offset.x = content_bounds.left() - bounds.left();
+                }
+            }
+            ScrollStrategy::Bottom => {
+                if self.axis.is_vertical() {
+                    scroll_offset.y = content_bounds.bottom() - bounds.bottom();
+                } else {
+                    scroll_offset.x = content_bounds.right() - bounds.right();
                 }
             }
             _ => {
