@@ -112,6 +112,12 @@ Each `SidebarMenu` with enabled items has one Tab stop for its rows. Use Up and 
 
 Right opens a submenu or moves to its first enabled child. Left closes an open submenu or moves to the parent. The horizontal keys reverse in a right-to-left layout. Tab and Shift+Tab continue through the window's focus order.
 
+A menu remembers the focused item by its position. When items can be inserted or reordered, give each item a stable `id`, so the focus and an open submenu stay on the item:
+
+```rust
+SidebarMenuItem::new(account.name.clone()).id(account.id)
+```
+
 ### Multiple Groups
 
 ```rust
@@ -271,6 +277,14 @@ Sidebar::new()
             .rounded(cx.theme().radius)
             .child("Custom Styled Sidebar")
     )
+```
+
+A sidebar that is collapsed to its icons is `sidebar::COLLAPSED_WIDTH` wide, whatever width it was given. Read the constant when a layout needs that width before the sidebar is laid out, such as a window's minimum size:
+
+```rust
+use gpui_kit::component::sidebar::COLLAPSED_WIDTH;
+
+let min_width = COLLAPSED_WIDTH + content_min_width;
 ```
 
 ### Interactive Header with Popup Menu
