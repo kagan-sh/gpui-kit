@@ -135,7 +135,7 @@ pub struct CommandState {
     selected_index: Option<usize>,
     preserve_no_selection: bool,
     loading: bool,
-    pending_scroll: Option<usize>,
+    pending_scroll: Option<(usize, ScrollStrategy)>,
     /// The placeholder last written to the query input, so that `render` only
     /// writes when it changed — `set_placeholder` notifies, and an
     /// unconditional notify from `render` would redraw every frame.
@@ -292,12 +292,29 @@ impl CommandState {
         self.preserve_no_selection = preserve_no_selection;
         self.pending_scroll = matched_ix
             .and_then(|matched_ix| self.matched.get(matched_ix))
-            .map(|matched| matched.row_ix);
+            .map(|matched| (matched.row_ix, ScrollStrategy::Nearest));
 
         if let Some((on_select, index)) = self.on_select_if_changed(previous_index) {
             window.defer(cx, move |window, cx| on_select(index, window, cx));
         }
 
+        cx.notify();
+    }
+
+    /// Scrolls the highlighted row to the top of the list, whole.
+    ///
+    /// The select keys scroll only as far as the highlight was off screen,
+    /// which leaves the row a page key lands on cut by the top edge. A page
+    /// key calls this once it has moved the highlight.
+    pub fn reveal_selected_row(&mut self, cx: &mut Context<Self>) {
+        let Some(row_ix) = self
+            .selected_index
+            .and_then(|index| self.matched.get(index))
+            .map(|matched| matched.row_ix)
+        else {
+            return;
+        };
+        self.pending_scroll = Some((row_ix, ScrollStrategy::Top));
         cx.notify();
     }
 
@@ -459,8 +476,8 @@ impl CommandState {
         self.pending_scroll = self
             .selected_index
             .and_then(|selected_index| self.matched.get(selected_index))
-            .map(|matched| matched.row_ix)
-            .or(Some(0));
+            .map(|matched| (matched.row_ix, ScrollStrategy::Nearest))
+            .or(Some((0, ScrollStrategy::Nearest)));
     }
 
     fn on_query_input_event(
@@ -587,7 +604,10 @@ impl CommandState {
         if let Some(next) = enabled
             && self.selected_index != Some(next)
         {
-            self.pending_scroll = self.matched.get(next).map(|matched| matched.row_ix);
+            self.pending_scroll = self
+                .matched
+                .get(next)
+                .map(|matched| (matched.row_ix, ScrollStrategy::Nearest));
             self.select(next, window, cx);
         }
     }
@@ -937,9 +957,8 @@ impl Render for CommandState {
             self.measure_rows(window, cx);
         }
 
-        if let Some(row_ix) = self.pending_scroll.take() {
-            self.scroll_handle
-                .scroll_to_item(row_ix, ScrollStrategy::Nearest);
+        if let Some((row_ix, strategy)) = self.pending_scroll.take() {
+            self.scroll_handle.scroll_to_item(row_ix, strategy);
         }
 
         let rows_count = self.rows.len();
@@ -2730,6 +2749,50 @@ mod tests {
         assert!(
             state.read_with(cx, |state, _| state.scroll_handle.base_handle().offset().y) < px(0.),
             "selecting the last row should have scrolled the list",
+        );
+    }
+
+    #[gpui::test]
+    fn a_page_key_reveals_the_row_it_lands_on_whole(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+
+        let (harness, cx) = cx.add_window_view(|window, cx| Harness {
+            state: cx.new(|cx| CommandState::new(window, cx)),
+            command: Rc::new(|state| {
+                Command::new(state)
+                    .items((0..50).map(|ix| CommandItem::new().label(format!("Item {ix}"))))
+            }),
+        });
+
+        cx.run_until_parked();
+        cx.update(|window, cx| _ = window.draw(cx));
+
+        let state = cx.update(|_, cx| harness.read(cx).state.clone());
+        // Five rows down: the highlight is still on screen, so the select key
+        // scrolled nothing, as a page key that lands mid-list would not.
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                for _ in 0..5 {
+                    state.select_by(1, window, cx);
+                }
+            })
+        });
+        cx.update(|window, cx| _ = window.draw(cx));
+        let landed = state.read_with(cx, |state, _| state.scroll_handle.base_handle().offset().y);
+        let selected = state.read_with(cx, |state, _| state.selected_index());
+
+        cx.update(|_, cx| state.update(cx, |state, cx| state.reveal_selected_row(cx)));
+        cx.update(|window, cx| _ = window.draw(cx));
+
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_index()),
+            selected,
+            "revealing the row must not move the highlight",
+        );
+        let revealed = state.read_with(cx, |state, _| state.scroll_handle.base_handle().offset().y);
+        assert!(
+            revealed < landed,
+            "the row a page key lands on is scrolled whole to the top of the list: {landed:?} -> {revealed:?}",
         );
     }
 

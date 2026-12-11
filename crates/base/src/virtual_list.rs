@@ -313,6 +313,20 @@ impl VirtualList {
                         - bounds.size.width.half()
                 }
             }
+            ScrollStrategy::Top => {
+                if self.axis.is_vertical() {
+                    scroll_offset.y = content_bounds.top() - bounds.top();
+                } else {
+                    scroll_offset.x = content_bounds.left() - bounds.left();
+                }
+            }
+            ScrollStrategy::Bottom => {
+                if self.axis.is_vertical() {
+                    scroll_offset.y = content_bounds.bottom() - bounds.bottom();
+                } else {
+                    scroll_offset.x = content_bounds.right() - bounds.right();
+                }
+            }
             _ => {
                 // Ref: https://github.com/zed-industries/zed/blob/0d145289e0867a8d5d63e5e1397a5ca69c9d49c3/crates/gpui/src/elements/div.rs#L3026
                 if self.axis.is_vertical() {
@@ -665,7 +679,7 @@ impl Element for VirtualList {
         if std::mem::take(&mut scroll_state.deferred_scroll_to_bottom) && self.items_count > 0 {
             scroll_state.deferred_scroll_to_item = Some(DeferredScrollToItem {
                 item_index: self.items_count - 1,
-                strategy: ScrollStrategy::Top,
+                strategy: ScrollStrategy::Bottom,
                 offset: 0,
                 scroll_strict: false,
             });
