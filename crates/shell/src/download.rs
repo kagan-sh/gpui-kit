@@ -175,14 +175,17 @@ fn run(
     if !parent.as_os_str().is_empty() {
         dir.create_dir_all(&parent).map_err(DownloadError::Io)?;
     }
-    let mut temp = parent.join(temp_name());
+    let mut temp: Option<PathBuf> = None;
     let outcome = pump(
-        &dir, &mut temp, cancel, &transport, grants, &mut url, &mut limit,
+        &dir, &parent, &mut temp, cancel, &transport, grants, &mut url, &mut limit,
     );
     if outcome.is_err() {
-        let _ = dir.remove_file(&temp);
+        if let Some(temp) = &temp {
+            let _ = dir.remove_file(temp);
+        }
     }
     let (bytes, digest) = outcome?;
+    let temp = temp.expect("pump success implies a temp file");
     if !digests_equal(&digest, &request.sha256) {
         let _ = dir.remove_file(&temp);
         return Err(DownloadError::HashMismatch);
@@ -201,7 +204,8 @@ fn run(
 
 fn pump(
     dir: &cap_std::fs::Dir,
-    temp: &mut PathBuf,
+    parent: &Path,
+    temp: &mut Option<PathBuf>,
     cancel: &AtomicBool,
     transport: &Transport,
     grants: &[DownloadGrant],
@@ -218,7 +222,7 @@ fn pump(
     let started = Instant::now();
     let mut last_chunk = Instant::now();
     let chunks = spawn_reader(response);
-    let mut file = open_temp_exclusive(dir, temp)?;
+    let mut file = open_temp_exclusive(dir, parent, temp)?;
     let mut hasher = sha2::Sha256::new();
     let mut written: u64 = 0;
     loop {
@@ -253,18 +257,25 @@ fn pump(
 }
 
 /// Opens the sibling temp file with `O_EXCL`, retrying under the next sequence
-/// number when the name is already taken.
+/// number when the name is already taken. `temp` stays `None` until the
+/// create succeeds, so error cleanup never removes a path this run did not
+/// create.
 fn open_temp_exclusive(
     dir: &cap_std::fs::Dir,
-    temp: &mut PathBuf,
+    parent: &Path,
+    temp: &mut Option<PathBuf>,
 ) -> Result<cap_std::fs::File, DownloadError> {
+    let mut candidate = parent.join(temp_name());
     let mut options = cap_std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     loop {
-        match dir.open_with(temp.as_path(), &options) {
-            Ok(file) => return Ok(file),
+        match dir.open_with(candidate.as_path(), &options) {
+            Ok(file) => {
+                *temp = Some(candidate);
+                return Ok(file);
+            }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                temp.set_file_name(temp_name());
+                candidate.set_file_name(temp_name());
             }
             Err(error) => return Err(DownloadError::Io(error)),
         }
@@ -283,14 +294,15 @@ fn follow_redirects(
             return Err(DownloadError::Cancelled);
         }
         let client = client_for(transport)?;
-        // `read_timeout` is async-only in reqwest 0.12, so the per-request
-        // total timeout is the blocking equivalent: it bounds `send()` until
-        // headers arrive, and the blocking `Response` re-applies it to every
-        // `read()`, so neither a header stall nor a body stall can hang for
-        // `TOTAL_TIMEOUT`. Slow-but-progressing bodies are unaffected.
+        // No `RequestBuilder::timeout` here: on blocking requests it stores a
+        // `TotalTimeout` that wraps the body in `TotalTimeoutBody` and kills
+        // the stream at a fixed wall-clock deadline, however healthy. The
+        // `ClientBuilder::timeout(STALL_TIMEOUT)` in `client_for` only sets
+        // `ClientHandle.timeout`, which bounds `send()` until headers arrive
+        // and re-arms on every blocking `read()`; `pump()` enforces the
+        // `TOTAL_TIMEOUT` wall clock separately.
         let response = client
             .get(url.clone())
-            .timeout(STALL_TIMEOUT)
             .send()
             .map_err(|error| DownloadError::Network(error.to_string()))?;
         if !http::follows_location(response.status()) {
@@ -405,13 +417,17 @@ fn check_dest(dest: &Path) -> Result<(PathBuf, PathBuf), DownloadError> {
     Ok((parent, name))
 }
 
+/// `ClientBuilder::timeout(STALL_TIMEOUT)` bounds the header wait and each
+/// blocking `read()` without imposing a total deadline (unlike
+/// `RequestBuilder::timeout`, which would wrap the body in `TotalTimeoutBody`
+/// and abort healthy streams at the deadline); `pump()` owns `TOTAL_TIMEOUT`.
 fn client_for(transport: &Transport) -> Result<reqwest::blocking::Client, DownloadError> {
     if let Some(client) = &transport.injected {
         return Ok(client.clone());
     }
     http::client_builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT)
+        .timeout(STALL_TIMEOUT)
         .build()
         .map_err(|error| DownloadError::Network(error.to_string()))
 }
@@ -1026,5 +1042,63 @@ mod tests {
             "{error:?}"
         );
         assert!(dir.is_clean(), "truncated bytes left behind");
+    }
+
+    #[test]
+    fn slow_but_progressing_stream_outlives_the_per_read_timeout() {
+        // `ClientBuilder::timeout` bounds each `read()`, not the whole
+        // request: chunks spaced 70 ms apart keep flowing under a 200 ms
+        // per-read timeout even though the 280 ms total exceeds it. A
+        // `RequestBuilder::timeout` would wrap the body in `TotalTimeoutBody`
+        // and kill this healthy stream at the deadline.
+        let dir = TempDir::default();
+        let chunk = vec![7u8; 1024];
+        let chunks = 5usize;
+        let mut body = Vec::with_capacity(chunk.len() * chunks);
+        for _ in 0..chunks {
+            body.extend_from_slice(&chunk);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection");
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                chunk.len() * chunks
+            );
+            stream.write_all(header.as_bytes()).expect("header");
+            for i in 0..chunks {
+                stream.write_all(&chunk).expect("chunk");
+                stream.flush().expect("flush");
+                if i + 1 < chunks {
+                    thread::sleep(Duration::from_millis(70));
+                }
+            }
+        });
+        let client = crate::http::client_builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("test client");
+        let grants = vec![DownloadGrant::new("127.0.0.1", 1024 * 1024)];
+        let outcome = run(
+            &dir.rooted(),
+            &grants,
+            DownloadRequest {
+                url: format!("http://{address}/slow"),
+                dest: PathBuf::from("file.bin"),
+                sha256: digest_of(&body),
+                max_bytes: None,
+            },
+            &AtomicBool::new(false),
+            Transport::test(client),
+        )
+        .expect("slow stream");
+        server.join().expect("server");
+        assert_eq!(outcome.bytes, body.len() as u64);
+        assert_eq!(outcome.sha256, hex(&digest_of(&body)));
+        assert_eq!(std::fs::read(dir.0.join("file.bin")).expect("file"), body);
     }
 }
