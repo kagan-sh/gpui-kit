@@ -197,5 +197,20 @@ ignored = ["log", "anyhow", "serde"]
 
 # `gpui-macros` 0.3.0 calls `String::trim_prefix`, which is unstable Rust; strip one
 # leading space the stable way until upstream publishes a fix.
+# `lb-wry` is longbridge's fork and is not on crates.io; kagan pins the same
+# rev in its own workspace, so a standalone fork build resolves identically.
+# GPUI Fast: one rev for every gpui-fast crate the fork resolves (the scheduler
+# comes from crates.io). Same rev kagan will pin in lane 2, so this avoids a
+# second Cargo.lock churn.
 [patch.crates-io]
 gpui-macros = { path = "third-party/gpui-macros" }
+lb-wry = { git = "https://github.com/kagan-sh/wry", rev = "831d9a8beaaeb9fa8d2047e788f1b48b3bf3032b" }
+gpui-fast-windows = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-apple = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-macos = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-platform = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-linux = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-wgpu = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-web = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-macros = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }

@@ -80,11 +80,15 @@ pub mod dock;
 pub(crate) mod drag;
 mod drag_paths;
 pub use drag_paths::DraggedPaths;
+#[cfg(feature = "quickjs")]
+pub mod download;
 pub(crate) mod engine;
 pub(crate) mod entities;
 pub(crate) mod error;
 pub mod host;
 pub mod host_modules;
+#[cfg(feature = "quickjs")]
+pub(crate) mod http;
 pub(crate) mod materialize;
 pub mod metrics;
 mod mount_view_error;

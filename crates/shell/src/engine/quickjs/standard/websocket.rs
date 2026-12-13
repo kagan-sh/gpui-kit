@@ -169,7 +169,7 @@ fn connect<'js>(ctx: Ctx<'js>, url: String, options: Opt<ConnectOptions>) -> Res
         request
             .headers_mut()
             .entry(tungstenite::http::header::USER_AGENT)
-            .or_insert(HeaderValue::from_static(super::USER_AGENT));
+            .or_insert(HeaderValue::from_static(crate::http::USER_AGENT));
         let operation = format!("WebSocket host {host_name}:{port}");
         let (stream, deadline) =
             network_connect::connect_tcp(&host_name, port, IO_TIMEOUT, &operation)

@@ -4049,6 +4049,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "accesskit 0.24.1",
  "anyhow",
@@ -4120,6 +4121,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-apple"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "anyhow",
  "async-task",
@@ -4176,6 +4178,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_unix",
@@ -4218,6 +4221,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macos"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_macos",
@@ -4256,6 +4260,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macros"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -4266,6 +4271,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-platform"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -4297,6 +4303,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-web"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4326,6 +4333,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-wgpu"
 version = "0.1.22"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4355,8 +4363,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-windows"
 version = "0.1.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9acec2e0b37a3f2368cec3570173e5f70d645d6ac7cd7d5aa4f9bdc88b833878"
+source = "git+https://github.com/kagan-sh/gpui-fast?rev=e34d514fa2e6#e34d514fa2e650947cfed7adfdbec74fde511798"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_windows",
@@ -6215,6 +6222,7 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 [[package]]
 name = "lb-wry"
 version = "0.57.3"
+source = "git+https://github.com/kagan-sh/wry?rev=831d9a8beaaeb9fa8d2047e788f1b48b3bf3032b#831d9a8beaaeb9fa8d2047e788f1b48b3bf3032b"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
