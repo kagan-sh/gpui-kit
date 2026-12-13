@@ -172,7 +172,7 @@ pub struct CommandState {
     has_non_template_row_sizes: bool,
     in_prepaint: bool,
     layout_notify_scheduled: bool,
-    scrolled_row_this_frame: Option<usize>,
+    scrolled_row_this_frame: Option<(usize, ScrollStrategy)>,
     matched: Vec<MatchedItem>,
     selected_index: Option<usize>,
     preserve_no_selection: bool,
@@ -889,7 +889,7 @@ impl CommandState {
         };
         let target_height = viewport_height.max(px(0.));
 
-        if let Some(anchor) = self.pending_scroll {
+        if let Some((anchor, _)) = self.pending_scroll {
             let anchor = anchor.min(len - 1);
             let mut start = anchor;
             let mut above = px(0.);
@@ -1152,10 +1152,10 @@ impl CommandState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(target_row) = self.scrolled_row_this_frame
+        if let Some((target_row, strategy)) = self.scrolled_row_this_frame
             && row_ix <= target_row
         {
-            self.pending_scroll = Some(target_row);
+            self.pending_scroll = Some((target_row, strategy));
         }
         self.notify_on_next_frame(window, cx);
     }
@@ -1298,7 +1298,7 @@ impl Render for CommandState {
             self.measure_rows(window, cx);
         }
 
-        self.scrolled_row_this_frame = self.pending_scroll.map(|(row_ix, _)| row_ix);
+        self.scrolled_row_this_frame = self.pending_scroll;
         if let Some((row_ix, strategy)) = self.pending_scroll.take() {
             self.scroll_handle.scroll_to_item(row_ix, strategy);
         }
