@@ -205,12 +205,12 @@ ignored = ["log", "anyhow", "serde"]
 [patch.crates-io]
 gpui-macros = { path = "third-party/gpui-macros" }
 lb-wry = { git = "https://github.com/kagan-sh/wry", rev = "831d9a8beaaeb9fa8d2047e788f1b48b3bf3032b" }
-gpui-fast-windows = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast-apple = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast-macos = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast-platform = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast-linux = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast-wgpu = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast-web = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
-gpui-fast-macros = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e6" }
+gpui-fast-windows = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast-apple = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast-macos = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast-platform = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast-linux = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast-wgpu = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast-web = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }
+gpui-fast-macros = { git = "https://github.com/kagan-sh/gpui-fast", rev = "e34d514fa2e650947cfed7adfdbec74fde511798" }

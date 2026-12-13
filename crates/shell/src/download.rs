@@ -7,7 +7,7 @@
 //! (hash mismatch, size overrun, network error, cancellation) removes the temp
 //! file, so unverified bytes never appear at `dest`.
 
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -24,6 +24,8 @@ pub const HARD_MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 const MAX_REDIRECTS: usize = 10;
 const CHUNK_BYTES: usize = 65536;
+const SYNC_CHANNEL_BOUND: usize = 8;
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -97,9 +99,9 @@ impl std::error::Error for DownloadError {}
 
 /// Streams `request.url` into `request.dest` inside the first write root.
 ///
-/// Every redirect hop re-authorizes against `grants` with a fresh client, so a
-/// hop can neither ride a proxy nor leave the granted hosts. The temp file is
-/// removed on every error, and `dest` appears only via the final atomic rename.
+/// Every redirect hop re-authorizes against `grants`, so a hop cannot leave
+/// the granted hosts. The temp file is removed on every error, and `dest`
+/// appears only via the final atomic rename.
 pub fn stream_to_file(
     capabilities: &Capabilities,
     grants: &[DownloadGrant],
@@ -152,10 +154,20 @@ fn run(
 ) -> Result<DownloadOutcome, DownloadError> {
     let mut url = reqwest::Url::parse(&request.url)
         .map_err(|error| DownloadError::Refused(format!("invalid download URL: {error}")))?;
+    if request
+        .max_bytes
+        .is_some_and(|n| n > HARD_MAX_DOWNLOAD_BYTES)
+    {
+        return Err(DownloadError::Refused(format!(
+            "download request exceeds the {HARD_MAX_DOWNLOAD_BYTES} byte hard cap"
+        )));
+    }
     let mut limit = authorize(&url, grants, transport.allow_local())?
-        .min(request.max_bytes.unwrap_or(u64::MAX))
-        .min(HARD_MAX_DOWNLOAD_BYTES);
+        .min(request.max_bytes.unwrap_or(u64::MAX));
     let (parent, name) = check_dest(&request.dest)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(DownloadError::Cancelled);
+    }
     let dir = capabilities
         .open(Path::new("."), Access::Write)
         .map(|grant| grant.into_parts().0)
@@ -163,9 +175,9 @@ fn run(
     if !parent.as_os_str().is_empty() {
         dir.create_dir_all(&parent).map_err(DownloadError::Io)?;
     }
-    let temp = parent.join(temp_name());
+    let mut temp = parent.join(temp_name());
     let outcome = pump(
-        &dir, &temp, cancel, &transport, grants, &mut url, &mut limit,
+        &dir, &mut temp, cancel, &transport, grants, &mut url, &mut limit,
     );
     if outcome.is_err() {
         let _ = dir.remove_file(&temp);
@@ -189,13 +201,13 @@ fn run(
 
 fn pump(
     dir: &cap_std::fs::Dir,
-    temp: &Path,
+    temp: &mut PathBuf,
     cancel: &AtomicBool,
     transport: &Transport,
     grants: &[DownloadGrant],
     url: &mut reqwest::Url,
     limit: &mut u64,
-) -> Result<(u64, Vec<u8>), DownloadError> {
+) -> Result<(u64, [u8; 32]), DownloadError> {
     let response = follow_redirects(transport, grants, url, cancel, limit)?;
     if !response.status().is_success() {
         return Err(DownloadError::Http(response.status().as_u16()));
@@ -204,8 +216,9 @@ fn pump(
         return Err(DownloadError::TooLarge(*limit));
     }
     let started = Instant::now();
+    let mut last_chunk = Instant::now();
     let chunks = spawn_reader(response);
-    let mut file = dir.create(temp).map_err(DownloadError::Io)?;
+    let mut file = open_temp_exclusive(dir, temp)?;
     let mut hasher = sha2::Sha256::new();
     let mut written: u64 = 0;
     loop {
@@ -215,8 +228,12 @@ fn pump(
         if started.elapsed() > TOTAL_TIMEOUT {
             return Err(DownloadError::Timeout("total download deadline exceeded"));
         }
-        match chunks.recv_timeout(STALL_TIMEOUT) {
+        if last_chunk.elapsed() > STALL_TIMEOUT {
+            return Err(DownloadError::Timeout("response stalled"));
+        }
+        match chunks.recv_timeout(POLL_INTERVAL) {
             Ok(Ok(chunk)) => {
+                last_chunk = Instant::now();
                 written += chunk.len() as u64;
                 if written > *limit {
                     return Err(DownloadError::TooLarge(*limit));
@@ -227,12 +244,29 @@ fn pump(
             // The reader ends the stream by dropping the sender; a truncated
             // body then fails the hash check below rather than here.
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Ok((written, hasher.finalize().to_vec()));
+                return Ok((written, hasher.finalize().into()));
             }
             Ok(Err(reason)) => return Err(DownloadError::Network(reason)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(DownloadError::Timeout("response stalled"));
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    }
+}
+
+/// Opens the sibling temp file with `O_EXCL`, retrying under the next sequence
+/// number when the name is already taken.
+fn open_temp_exclusive(
+    dir: &cap_std::fs::Dir,
+    temp: &mut PathBuf,
+) -> Result<cap_std::fs::File, DownloadError> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    loop {
+        match dir.open_with(temp.as_path(), &options) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                temp.set_file_name(temp_name());
             }
+            Err(error) => return Err(DownloadError::Io(error)),
         }
     }
 }
@@ -248,9 +282,15 @@ fn follow_redirects(
         if cancel.load(Ordering::Acquire) {
             return Err(DownloadError::Cancelled);
         }
-        let client = client_for(url, transport)?;
+        let client = client_for(transport)?;
+        // `read_timeout` is async-only in reqwest 0.12, so the per-request
+        // total timeout is the blocking equivalent: it bounds `send()` until
+        // headers arrive, and the blocking `Response` re-applies it to every
+        // `read()`, so neither a header stall nor a body stall can hang for
+        // `TOTAL_TIMEOUT`. Slow-but-progressing bodies are unaffected.
         let response = client
             .get(url.clone())
+            .timeout(STALL_TIMEOUT)
             .send()
             .map_err(|error| DownloadError::Network(error.to_string()))?;
         if !http::follows_location(response.status()) {
@@ -288,9 +328,9 @@ fn authorize(
     allow_local: bool,
 ) -> Result<u64, DownloadError> {
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(DownloadError::Refused(format!(
-            "download URL {url} carries userinfo"
-        )));
+        return Err(DownloadError::Refused(
+            "download URL must not carry userinfo".to_owned(),
+        ));
     }
     let host = url
         .host_str()
@@ -299,6 +339,11 @@ fn authorize(
         .iter()
         .find(|grant| grant.host.eq_ignore_ascii_case(host))
         .ok_or_else(|| DownloadError::Refused(format!("download host {host} is not granted")))?;
+    if grant.max_bytes > HARD_MAX_DOWNLOAD_BYTES {
+        return Err(DownloadError::Refused(format!(
+            "download grant for {host} exceeds the {HARD_MAX_DOWNLOAD_BYTES} byte hard cap"
+        )));
+    }
     if allow_local {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(DownloadError::Refused(format!(
@@ -360,29 +405,23 @@ fn check_dest(dest: &Path) -> Result<(PathBuf, PathBuf), DownloadError> {
     Ok((parent, name))
 }
 
-fn client_for(
-    url: &reqwest::Url,
-    transport: &Transport,
-) -> Result<reqwest::blocking::Client, DownloadError> {
+fn client_for(transport: &Transport) -> Result<reqwest::blocking::Client, DownloadError> {
     if let Some(client) = &transport.injected {
         return Ok(client.clone());
     }
-    let mut builder = http::client_builder()
+    http::client_builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TOTAL_TIMEOUT);
-    let host = url.host_str().unwrap_or_default();
-    if http::is_loopback_host(host) {
-        builder = http::pin_loopback(builder, host);
-    }
-    builder
+        .timeout(TOTAL_TIMEOUT)
         .build()
         .map_err(|error| DownloadError::Network(error.to_string()))
 }
 
 /// Reads the body on its own thread in 64 KiB pieces so the pump can bound a
 /// stalled server with `recv_timeout` and notice cancellation between chunks.
+/// The channel holds at most [`SYNC_CHANNEL_BOUND`] chunks (512 KiB), so a
+/// fast network with slow disk I/O cannot buffer unbounded RAM.
 fn spawn_reader(response: reqwest::blocking::Response) -> mpsc::Receiver<Result<Vec<u8>, String>> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(SYNC_CHANNEL_BOUND);
     thread::spawn(move || {
         let mut response = response;
         let mut buf = vec![0u8; CHUNK_BYTES];
@@ -546,6 +585,24 @@ mod tests {
         (address, server)
     }
 
+    /// Streams `body` with no `Content-Length` header (`Connection: close`
+    /// delimits it), so only the streaming byte-count guard can stop an
+    /// over-limit body. Write errors are ignored: the client stops reading
+    /// once the limit trips.
+    fn serve_without_length(body: &[u8]) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let body = body.to_vec();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection");
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&body);
+        });
+        (format!("http://{address}/file"), server)
+    }
+
     /// The strict production path: no test transport, so loopback and plain
     /// HTTP never reach the network — they are refused up front.
     fn download_strict(
@@ -683,6 +740,85 @@ mod tests {
     }
 
     #[test]
+    fn aborts_when_the_stream_exceeds_max_bytes_without_content_length() {
+        let dir = TempDir::default();
+        let body = vec![9u8; 64 * 1024];
+        let (url, server) = serve_without_length(&body);
+        let grants = vec![DownloadGrant::new("127.0.0.1", 1024 * 1024)];
+        let error = download(
+            &dir,
+            &grants,
+            &url,
+            "file.bin",
+            digest_of(&body),
+            Some(1024),
+            &AtomicBool::new(false),
+        )
+        .expect_err("over-limit download");
+        server.join().expect("server");
+        assert!(matches!(error, DownloadError::TooLarge(1024)), "{error:?}");
+        assert!(dir.is_clean(), "over-limit bytes left behind");
+    }
+
+    #[test]
+    fn refuses_too_many_redirects() {
+        let dir = TempDir::default();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let url = format!("http://localhost:{}/loop", address.port());
+        let target = url.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..=MAX_REDIRECTS {
+                let (mut stream, _) = listener.accept().expect("connection");
+                let mut head = [0; 4096];
+                let _ = stream.read(&mut head);
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .expect("redirect");
+            }
+        });
+        let grants = vec![DownloadGrant::new("localhost", 1024)];
+        let error = download(
+            &dir,
+            &grants,
+            &url,
+            "file.bin",
+            [0u8; 32],
+            None,
+            &AtomicBool::new(false),
+        )
+        .expect_err("redirect loop");
+        server.join().expect("server");
+        assert!(matches!(error, DownloadError::Refused(_)), "{error:?}");
+        assert!(dir.is_clean(), "redirect bytes left behind");
+    }
+
+    #[test]
+    fn rejects_a_non_2xx_status_and_leaves_no_file() {
+        let dir = TempDir::default();
+        let (address, server) = serve_on(b"missing", "404 Not Found");
+        let grants = vec![DownloadGrant::new("127.0.0.1", 1024)];
+        let error = download(
+            &dir,
+            &grants,
+            &format!("http://{address}/gone"),
+            "file.bin",
+            digest_of(b"missing"),
+            None,
+            &AtomicBool::new(false),
+        )
+        .expect_err("404 download");
+        server.join().expect("server");
+        assert!(matches!(error, DownloadError::Http(404)), "{error:?}");
+        assert!(dir.is_clean(), "error bytes left behind");
+    }
+
+    #[test]
     fn follows_a_redirect_across_granted_hosts() {
         let dir = TempDir::default();
         let body = b"redirected".to_vec();
@@ -730,7 +866,13 @@ mod tests {
         .expect_err("ungranted redirect");
         hop_server.join().expect("hop server");
         // The target never sees a request, so unblock its listener to join it.
-        let _ = std::net::TcpStream::connect(target_address);
+        // Half-close the write side: the FIN lets the server's `read` return,
+        // while our still-open read side absorbs its response write (dropping
+        // immediately would RST the socket and fail the write with BrokenPipe).
+        let unblock = std::net::TcpStream::connect(target_address).expect("unblock");
+        unblock
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close");
         target_server.join().expect("target server");
         assert!(matches!(error, DownloadError::Refused(_)), "{error:?}");
         assert!(dir.is_clean(), "redirect bytes left behind");
