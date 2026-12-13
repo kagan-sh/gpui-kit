@@ -27,6 +27,8 @@ x11 = ["gpui_platform?/x11", "gpui-fast-platform?/x11"]
 web-threads = ["gpui_platform?/multithreaded", "gpui_web?/multithreaded", "gpui-fast-platform?/multithreaded", "gpui-fast-web?/multithreaded"]
 # Select GPUI Fast across the core, platforms, and already-enabled layers.
 gpui-fast = ["dep:gpui-fast", "dep:gpui-fast-platform", "dep:gpui-fast-web", "gpui-base/gpui-fast", "gpui-component?/gpui-fast", "gpui-kit-assets?/gpui-fast"]
+# Forward GPUI Fast's host-manifest opt-out for apps that embed their own Windows manifest.
+windows-manifest-provided-by-host = ["gpui-fast?/windows-manifest-provided-by-host"]
 # Offscreen windows render their scene to an image; see GPUI Fast's `offscreen` feature.
 offscreen = ["gpui-fast?/offscreen", "gpui-fast-platform?/offscreen"]
 # The styled component library, `gpui_kit::component`. Initializes `gpui-base` too.
