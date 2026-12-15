@@ -35,18 +35,12 @@ gpui-fast = [
     "gpui-fps/gpui-fast",
     "gpui-component?/gpui-fast",
     "gpui-kit/gpui-fast",
-    "gpui-webview?/gpui-fast",
 ]
-default = ["gpui-pre", "quickjs", "components", "webview"]
+default = ["gpui-pre", "quickjs", "components"]
 # The `gpui-component` catalog (`gpui_shell::components`), which scripts import
 # as `"gpui-component"`. Without it the runtime binds `gpui-base` only and does
 # not depend on the styled component library at all.
 components = ["dep:gpui-component"]
-# `WebView` and `WebViewState` in the `"gpui-component"` catalog: a native web
-# page, through `gpui-webview`. GPUI overlays render above the page only with
-# GPUI Fast's window composition, so this selects GPUI Fast for the whole
-# runtime; on Linux a page needs an X11 or XWayland window.
-webview = ["components", "gpui-fast", "dep:gpui-webview", "dep:wry"]
 # The scripting engine. See `src/engine/mod.rs` for the surface an engine has
 # to provide; QuickJS is the only implementation today, and the feature exists
 # so a second one can be added without the seam having to be invented first.
@@ -66,12 +60,9 @@ gpui-fast-platform = { workspace = true, optional = true, features = ["multithre
 gpui-base = { workspace = true, features = ["inspector"] }
 gpui-fps.workspace = true
 gpui-component = { workspace = true, features = ["syntect"], optional = true }
-gpui-webview = { workspace = true, optional = true }
-# Not named in the source: `gpui-webview` takes its GPUI types from the Kit, whose backend
-# follows the runtime's `gpui-fast`. It stays non-optional because GPUI's macros route their
-# paths through `gpui_kit` whenever the manifest lists it, enabled or not.
+# Not named in the source: GPUI's macros route their paths through `gpui_kit`
+# whenever the manifest lists it, enabled or not.
 gpui-kit = { path = "../kit", version = "0.13.0", default-features = false, features = ["x11"] }
-wry = { version = "0.57.3", optional = true }
 
 # Keep bindings, JIT runtime and vendored standard modules on the same crates.io release.
 rquickjs = { package = "quickjs-jit", version = "=0.14.1", features = [

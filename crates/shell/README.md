@@ -324,46 +324,6 @@ and requests frames only while the element is drawn.
 Disabled, selected and checked appearance is the caller's to draw; the base
 layer only reports the state.
 
-### WebView
-
-`"gpui-component"` exports `WebViewState` and `WebView` (the default `webview`
-feature). The state owns a native web page — WKWebView, WebView2 or WebKitGTK —
-so the document and its history survive renders; `WebView` places it in the
-layout and takes shell style for its size.
-
-```js
-import { WebView, WebViewState } from "gpui-component";
-
-// In init():
-this.page = WebViewState.new("https://gpui-kit.com");
-
-// In render():
-WebView.new(this.page)
-  .flex_1()
-  .on_load((url, cx) => this.page.evaluate_script("window.ipc.postMessage(document.title)"))
-  .on_message((title, cx) => { this.title = title; cx.notify(); });
-```
-
-| Method | On | Description |
-| --- | --- | --- |
-| `load_url(url)` / `url()` | `WebViewState` | Navigate, and read the current address |
-| `back()` / `forward()` / `reload()` | `WebViewState` | History and reload |
-| `evaluate_script(js)` | `WebViewState` | Run JavaScript in the page; the page answers through a message |
-| `set_zoom(zoom)` / `zoom()` | `WebViewState` | Page zoom, where `1` is the natural size; the engine scales the page and keeps it across navigations |
-| `set_theme(theme)` | `WebViewState` | The scheme the page sees in `prefers-color-scheme`. By default (`"auto"`) it follows the application theme's appearance; `"light"`, `"dark"` or `"system"` override it. On Linux it is GTK's process-wide preference, shared by every page |
-| `.on_load(handler)` | `WebView` | `handler(url, cx)` after each document finishes loading |
-| `.on_message(handler)` | `WebView` | `handler(text, cx)` for each `window.ipc.postMessage(text)` from the page |
-
-Only `http` and `https` documents load, whether the script or the page
-navigates, and each needs the network grant a `fetch` of it would: a `GET` in
-`capabilities.network.hosts` or `capabilities.network.http`. A navigation that
-is not granted is cancelled, and a message from a page that is not granted is
-dropped. The feature builds the runtime
-on GPUI Fast; on Linux the page needs an X11 or XWayland window (start with
-`WAYLAND_DISPLAY=` in a Wayland session), and on Windows it draws above GPUI
-content it overlaps. [`examples/js_webview`](../../examples/js_webview/main.js)
-is a small browser built on it.
-
 ### MessageScroller
 
 `MessageScrollerState.new(count)` is a virtualized transcript's rows, scroll

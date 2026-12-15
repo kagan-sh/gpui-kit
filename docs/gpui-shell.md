@@ -2332,55 +2332,6 @@ descriptor, its exports, and any companion parts — or explicitly deferred with
 reason. That file is the single answer to "why is X not bound"; a prose list
 beside the source would be a second answer, and the one nothing checks.
 
-### 14.8 WebView
-
-`WebViewState` and `WebView` are registered in the catalog by the default
-`webview` feature, over `gpui-webview`. They follow the retained-state shape
-of `EditorState` and `Editor`: the state owns the native webview, so the
-document, its history and its scroll position survive renders, and the element
-places it in the layout.
-
-**Traffic in both directions is text.** The script reaches the page with
-`evaluate_script(js)`, which returns nothing; the page answers with
-`window.ipc.postMessage(text)`, delivered to `WebView.on_message`.
-`WebView.on_load(url)` reports each document that finishes loading, whoever
-navigated, because that is the first moment a page can be spoken to. A JSON
-protocol between the two is the application's to define.
-
-The native handlers have no `App`, so they push into a bounded channel
-(1,024 events; a message over 1 MiB is dropped) that a window task drains,
-invoking the listeners of the most recent render. The listeners live in the
-state rather than on the element, the way an input's `on_change` does, and a
-render that drops one stops its delivery. The channel's senders live in the
-native webview, so the task ends when the state is released.
-
-**Only `http` and `https` load.** The rule applies to `load_url`, the initial
-URL, and the page's own navigation, through wry's navigation handler; `about:`
-is let through because the engines use `about:blank` while setting up. Without
-it a page or a script could open `file:` URLs and read the disk past every
-`fs` grant.
-
-**A page needs the network grant a `fetch` of it would.** The script runs code
-in the page with `evaluate_script` and reads its replies through `on_message`,
-so showing a page is network access: without a grant, a WebView would read
-loopback and LAN services that the application's own `fetch` is refused. The
-creating script's grant is kept with the state and checked, as a `GET` of the
-URL (`Capabilities::may_get`), on the initial URL, `load_url`, every navigation
-through wry's navigation handler, and `evaluate_script`. A page message is
-delivered only when its sending document is granted, and `on_load` reports only
-granted documents, so a document reached past the navigation check (a server
-redirect the engine does not route through the handler) can neither answer the
-script nor run its code. A navigation that is not granted is cancelled rather
-than handed to the system browser, because a page can navigate without a
-gesture. On macOS the handler also sees frame navigations, so an iframe from an
-ungranted host does not load either.
-
-**Platform limits come from `gpui-webview`.** GPUI overlays render above the
-page only with GPUI Fast, so the feature selects GPUI Fast for the whole runtime. On Linux the page needs an X11
-window; on a Wayland window `WebViewState` throws with that reason, and the
-host does not force X11 on applications that never create a page. On Windows
-the native page draws above GPUI content it overlaps.
-
 ---
 
 ## 15. Dock and Panels

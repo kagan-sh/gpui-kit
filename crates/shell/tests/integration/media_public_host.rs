@@ -411,12 +411,8 @@ fn catalog_exposes_only_renderable_media_surfaces() {
     .unwrap();
     media::register(&mut registry).unwrap();
     let frozen = registry.freeze().unwrap();
-    let mut descriptors = vec!["Image", "Editor", "Diff"];
-    let mut states = vec!["EditorState", "DiffState"];
-    if cfg!(feature = "webview") {
-        descriptors.push("WebView");
-        states.push("WebViewState");
-    }
+    let descriptors = vec!["Image", "Editor", "Diff"];
+    let states = vec!["EditorState", "DiffState"];
     assert_eq!(
         frozen
             .descriptors()
